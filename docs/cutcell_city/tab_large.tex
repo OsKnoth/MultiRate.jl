@@ -1,0 +1,37 @@
+Job on one Levante node (4 A100, GPU-aware MPI), $T=900$~s, $\dt=0.5$~s (1800 steps), $\Theta$, \code{:mgp},
+gravity explicit in $W$, energy criterion, agglomeration below 4096 columns. Preparation: CityGML 26~s,
+level set 2~s, fractions and small-cell removal 74~s (16 threads), divergence-free projection 328~s (host
+PCG, capped at 400 iterations). Run: 1722~s, stable throughout.
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+per step, average over $t=300\dots900$~s & \\
+\midrule
+GMRES iterations, acoustic / advection & 6.5 / 6.0\\
+setup (frozen data, multigrid stencils) & 0.020 s\\
+$N(Y)$ (two stages) & 0.052 s\\
+acoustic factor & 0.597 s\\
+advection factor & 0.235 s\\
+total & 0.904 s (1.8 s per simulated second)\\
+throughput & $4.7\cdot10^6$ cells/s per GPU\\
+\midrule
+relative mass change after 900 s & $4.1\cdot10^{-11}$\\
+relative $\Theta$ change after 900 s & $-4.3\cdot10^{-5}$ (nudging strip)\\
+$u(10\text{ m})$: mean over the fluid / maximum & 2.3 / 17--18 m/s\\
+$\max|w|$ & 9 m/s\\
+\bottomrule
+\end{tabular}
+\end{center}
+With $4.3\cdot10^6$ cells per GPU the throughput is 65\,\% of the one-GPU street run ($7.2\cdot10^6$
+cells/s with $2.1\cdot10^6$ cells) and four times that of the street domain on $2\times2$ GPUs
+($1.1\cdot10^6$ cells/s per GPU): with enough work per GPU the exchanges of the multigrid are largely hidden.
+The acoustic factor is 66\,\% of the step, the advection factor 26\,\%. $\Theta$ is conserved by the
+discretization; its change comes from the relaxation in the nudging strip.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{leipzig_large.png}
+\caption{Large Leipzig region after 900~s: wind speed at $z=10$~m (buildings grey; the dashed line marks the
+section) and the vertical velocity in the $x$--$z$ section at $y=1338$~m. Westerly inflow of 5~m/s from the
+nudging strip at the east end (periodic domain).}
+\end{figure}

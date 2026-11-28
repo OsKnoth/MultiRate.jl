@@ -1,0 +1,430 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,booktabs,hyperref,graphicx}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\dt}{\Delta t}
+\newcommand{\dx}{\Delta x}
+\title{City-scale flow on Cartesian cut cells:\\geometry, discretization, Rosenbrock time stepping and\\the acoustic multigrid of \code{FV3DKA.CutKA}}
+\author{MultiRate notes}
+\date{\today}
+\begin{document}
+\sloppy
+\maketitle
+
+\begin{abstract}
+This note collects everything that enters the city-scale simulations with the GPU cut-cell model
+\code{FV3DKA.CutKA}: the cut-cell generator from CityGML LoD1/LoD2 data (level set of convex prisms, exact
+volume and face fractions on Freudenthal tetrahedra, small-cell removal), the finite-volume discretization on
+the Arakawa C-grid (ASAM advection with virtual grid sizes, shift technique for the momenta, pressure gradient
+in product form or with a prognostic pressure), the boundary conditions (periodic sides, closed building walls,
+rigid lid with sponge, nudging strip), the Rosenbrock W-method Ros2AMF with approximate matrix factorization,
+the matrix-free GMRES with an energy-norm stopping criterion, the geometric multigrid for the acoustic factor
+(Schur complement, Galerkin coarsening, zebra line smoother, agglomeration of the coarse levels) and the
+parallelization on several GPUs. The test case is the Eisenbahnstra\ss e in Leipzig at $\dx=4$~m
+($576\times128\times29$ cells, 1278 buildings) and a larger region of $4.6\times2.0$~km$^2$
+($1152\times512\times29$ cells, 6330 buildings).
+\end{abstract}
+
+\tableofcontents
+
+%======================================================================
+\section{Model equations}
+The dry compressible Euler equations in conservative variables, density $\rho$, momentum
+$\rho\mathbf u=(U,V,W)$ and $\Theta=\rho\theta$,
+\begin{align*}
+\partial_t\rho+\nabla\cdot(\rho\mathbf u)&=0,\\
+\partial_t(\rho\mathbf u)+\nabla\cdot(\rho\mathbf u\otimes\mathbf u)+\nabla p&=-\rho g\,\mathbf e_z+\mathbf F_{\text{nudge}}-\alpha(z)\,W\,\mathbf e_z,\\
+\partial_t\Theta+\nabla\cdot(\Theta\mathbf u)&=F_{\Theta,\text{nudge}},\qquad
+p=p_{00}\Bigl(\frac{R\Theta}{p_{00}}\Bigr)^{\gamma}.
+\end{align*}
+No hydrostatic background state is subtracted anywhere (the full $\rho$, $p$ enter all terms).
+The model is inviscid: there is no surface drag, no wall function and no turbulence closure in
+\code{CutKA} (the building walls are free-slip). The initial state is a stably stratified atmosphere
+($N=0.01$~s$^{-1}$, $\theta_0=300$~K) at rest relative to a uniform wind $U_0=5$~m/s.
+
+Variant \code{pvar = :p} (Section~\ref{sec:pvar}): the pressure is a sixth prognostic variable with the
+equation that follows from the equation of state by the chain rule, $\partial_t p=P\,\partial_t\Theta$,
+$P=\partial p/\partial\Theta=\gamma p/\Theta$, as in the moist model.
+
+%======================================================================
+\section{Cut-cell generator (\code{src/Buildings})}
+\subsection{CityGML}
+\code{read\_citygml(files)} reads the polygons of the buildings from CityGML LoD1 or LoD2 files
+(exterior ring and holes, 3D vertices in the GIS coordinates, here ETRS89/UTM zone 33, EPSG:25833, heights
+above sea level). For Leipzig the city provides one file per district (63 files, 1.5~GB,
+$1.6\cdot10^6$ polygons; reading takes 17~s). The script keeps the buildings with all vertices inside the
+domain minus a margin of 8~m and outside the nudging strip.
+
+\paragraph{Terrain.} The ground of the city rises by about 11~m along the Eisenbahnstra\ss e. The present
+runs flatten it: every building is lowered to $z=0$ by its own lowest vertex (its height above its own
+ground is kept). A terrain surface would enter the level set as one more solid (the minimum with $z-z_s(x,y)$).
+
+\subsection{Level set}
+\code{building\_levelset(polys; origin, L)} builds a signed distance-like function $\varphi(x,y,z)$, $\varphi<0$
+inside the buildings and $\varphi=0$ exactly on their polyhedral surface (the construction of ASAM, SRC/GRID):
+\begin{enumerate}
+\item every top surface (LoD2 roof face, top face of an LoD1 solid; faces below another face, e.g.\ ground
+faces, are dropped) defines the prism between it and the ground;
+\item the prism is decomposed into convex prisms (ear clipping of the footprint, Hertel--Mehlhorn merging);
+\item a convex prism is the intersection of half-spaces $\{\mathbf n_f\cdot(\mathbf x-\mathbf x_f)\le0\}$; its level set is
+$\varphi_P(\mathbf x)=\max_f \mathbf n_f\cdot(\mathbf x-\mathbf x_f)$;
+\item the buildings are the union, $\varphi=\min\bigl(\min_P\varphi_P,\;z\bigr)$ (the ground plane included);
+courtyards are cut out by $\max(\varphi,-\varphi_{\text{hole}})$;
+\item the prisms are sorted into a binary tree of bounding boxes (ASAM \code{Tree\_Mod}), so that
+$\varphi$ at a point needs only the prisms of the leaves near it.
+\end{enumerate}
+For the large Leipzig region: 17362 convex prisms, built in 2.4~s; highest roof 142~m.
+
+\subsection{Volume and face fractions}
+\code{cut\_geometry($\varphi$; $\dx$, zf, nsub, $\delta_{\text{sub}}$)} computes on the simulation grid
+($\dx=\Delta y=4$~m, vertical faces \code{zf}) the fluid volume fraction $V_f\in[0,1]$ of every cell and
+the open fractions $A_x$, $A_y$, $A_z$ of its faces:
+\begin{itemize}
+\item cells into which no solid reaches (bounding boxes, the tree) are fluid;
+\item the others are divided into $n_{\text{sub},x}\times n_{\text{sub},y}\times\lceil\Delta z/\delta_{\text{sub}}\rceil$
+sub-cells (here $8\times8$ and $\delta_{\text{sub}}=0.5$~m), $\varphi$ at their corners;
+\item every sub-cell is split into the six Freudenthal (Kuhn) tetrahedra along the paths $000\to111$;
+the fluid fraction of a tetrahedron with the linear interpolant of the four vertex values
+$a\ge b\ge c\ge d$ is exact:
+\[
+f=\begin{cases}
+\dfrac{a^3}{(a-b)(a-c)(a-d)}, & b\le0<a,\\[2ex]
+\dfrac{a^2b^2-ab(a+b)(c+d)+cd(a^2+ab+b^2)}{(a-c)(a-d)(b-c)(b-d)}, & c\le0<b,\\[2ex]
+1-\dfrac{(-d)^3}{(a-d)(b-d)(c-d)}, & d\le0<c;
+\end{cases}
+\]
+\item the face fractions come from the triangles of the same decomposition on the faces
+($f=a^2/((a-b)(a-c))$ or $1-c^2/((a-c)(b-c))$), so that the volume and face fractions describe one closed,
+piecewise planar surface;
+\item fractions below $10^{-12}$ are set to 0, above $1-10^{-12}$ to 1.
+\end{itemize}
+The fractions are exact wherever only one plane of the buildings is active in a tetrahedron; errors occur only
+at the edges of the buildings and are of second order in the sub-cell size. The geometry of the street
+domain takes 6~s, of the large region 163~s (16 threads).
+
+\subsection{Small-cell removal}
+Real LoD2 geometry (roofs and walls in general position) produces cut cells down to $V_f\sim10^{-6}$ with
+face/volume ratios $\sim10^5$, and slits between neighbouring buildings with open fractions $A\sim10^{-3}$.
+Both were fatal in the Leipzig runs: the tiny cells made the stage matrices so ill conditioned that GMRES
+stalled at 300 iterations and the second step produced NaN; on the slit faces the velocity is driven by the
+pressure difference alone while carrying almost no flux, and it grew to 40~m/s.
+\code{remove\_small\_cells!(cg; vmin, amin)} (ASAM \code{RelVol}):
+\begin{enumerate}
+\item faces with $0<A<a_{\min}$ are closed;
+\item repeated until nothing changes: cut cells with $0<V_f<v_{\min}$ become solid; faces are open only between
+two fluid cells (periodic in $x$, $y$); fluid cells without an open face become solid.
+\end{enumerate}
+With $v_{\min}=a_{\min}=0.1$: street domain 62940 cut cells remain; large region 55890 cells removed
+($4.5\cdot10^{-5}$ of the fluid volume) and 94264 faces closed, 350623 cut cells remain. After the removal
+the Leipzig runs are stable (600~s at $\dt=0.5$~s, maximum speed saturating at 21.7~m/s).
+
+\subsection{Vertical levels and the grid}
+\code{stretched\_levels(H; dz0, z1, r)}: uniform $\Delta z=4$~m up to 32~m, then stretched by the factor
+1.1 per level up to $H=300$~m (29 levels, $\Delta z=4\dots28.2$~m). \code{fv3d\_grid(cg)} makes the
+\code{FV3D.Grid3D}: cell volumes $V_f\Delta x\Delta y\Delta z_k$, open face areas, the \emph{mask} (the cut
+cells and their neighbours within one cell in $x$, $y$, $z$) and the indicators $M_x$, $M_y$ of the horizontal
+faces of masked cells. The weights $w_k$ of the interpolation of $\rho$ to the $z$-faces of stretched levels
+are part of the grid.
+
+%======================================================================
+\section{Spatial discretization}
+\subsection{Grid and unknowns}
+Arakawa C-grid, periodic in $x$ and $y$: $\rho$, $\Theta$ (and $p$) at the cell centres, $U$, $V$ on the $x$-
+and $y$-faces, $W$ on the $z$-faces $k=2\dots n_z$ ($W=0$ at the ground and the top). All fluxes go through
+the open face areas $A\,\Delta y\,\Delta z_k$ etc.; the divergence is divided by the fluid volume
+$V_f\Delta x\Delta y\Delta z_k$. On the GPU the state of a tile is \code{Q[I, J, k, v]} with one halo
+column, $v=\rho,U,V,W,\Theta\,(,p)$.
+
+\subsection{Mass and $\Theta$ fluxes}
+\[
+\partial_t\rho_c=-\frac{1}{V_c}\sum_f \pm A_f M_f,\qquad
+\partial_t\Theta_c=-\frac{1}{V_c}\sum_f \pm A_f\,\theta_f M_f,
+\]
+$M_f$ the momentum normal to face $f$. The face value $\theta_f$ is the pseudo third-order upwind
+reconstruction of ASAM (Jähn et al.\ 2015, GMD 8, 317) with virtual grid sizes from volumes and face areas,
+\[
+\theta_f=\theta_C+\alpha_1(\theta_D-\theta_C)+\alpha_2(\theta_C-\theta_U),\quad
+h_U=\frac{V_U}{a_{UC}},\;h_C=\frac{V_C}{\frac12(a_{UC}+a_{CD})},\;h_D=\frac{V_D}{a_{CD}},
+\]
+$\alpha_1=h_C(h_U+h_C)/((h_C+h_D)(h_U+h_C+h_D))$, $\alpha_2=h_Ch_D/((h_U+h_C)(h_U+h_C+h_D))$
+($\alpha_1=1/3$, $\alpha_2=1/6$ on a uniform grid), with the Koren limiter (ASAM \code{PhiLim}) and the
+unequal-grid form on stretched levels. On the faces of masked cells $\theta_f$ is first-order upwind.
+$\Theta$ and $\rho$ are conserved exactly (flux form) in every scheme and every linear solve below.
+
+\subsection{Pressure gradient and gravity}
+Product form (\code{FV3D\_PRESSURE\_FORM = :product}): on a face between cells $l$ and $r$
+\[
+\partial_t M_f \mathrel{+}= -\frac{P_f\,(\Theta_r-\Theta_l)}{h_f},\qquad
+P_f=\tfrac12\Bigl(\frac{\gamma p(\Theta_l)}{\Theta_l}+\frac{\gamma p(\Theta_r)}{\Theta_r}\Bigr),
+\]
+$h_f=\Delta x$, $\Delta y$ or the distance $\Delta\tilde z_k$ of the cell centres; with frozen $P_f$ the
+acoustic part is linear in the state, so its Jacobian is exact. Gravity on the open $z$-faces,
+$-g\rho_f$, $\rho_f=w_k\rho_{k-1}+(1-w_k)\rho_k$. The hydrostatic column of the initial state is discretely
+balanced in this form. With the prognostic pressure (\code{pvar = :p}) the face term is $-(p_r-p_l)/h_f$ of
+the variable $p$.
+
+\subsection{Momentum advection: shift technique}
+Each fluid cell gets a left and a right value of each velocity component from its two faces in that direction
+(Hicken et al.\ 2005; Jähn et al.\ 2015),
+\[
+u_{LC}=\begin{cases}u_L, & a_L\ge a_R,\\ \bigl(a_Lu_L+(a_R-a_L)u_R\bigr)/a_R,& \text{else},\end{cases}
+\]
+($u_{RC}$ alike). The six cell fields are advected as cell-centred mixing ratios with the mass fluxes of the
+scalars, and the tendencies return to the faces with the volume weights
+$T_f=(V_RT_{LC}(R)+V_LT_{RC}(L))/(V_L+V_R)$, $V_R=V(R)\,a_f/(a_f+a_R')$. A uniform flow is preserved exactly.
+The momentum advection is the slow tendency $S(q)$.
+
+\subsection{Split into fast and slow parts}
+$N(q)=F(C(q),q)+S(q)$: the frozen coefficients $C(q)$ (face $\theta_f$, $P_f$, the upwind coefficients
+$a^\pm$ of the masked advection, the cell velocities of the shifted momenta) and the fast operator $F$, linear
+in its second argument (mass and $\Theta$ fluxes, pressure gradient, gravity, sponge), plus the slow
+momentum advection $S$. On the GPU $F$ is applied by three kernels per region (\code{:hthermo},
+\code{:hmomentum}, \code{:vertical}).
+
+%======================================================================
+\section{Boundary conditions and forcing}
+\begin{description}
+\item[Lateral] periodic in $x$ and $y$.
+\item[Ground, top and building surfaces] closed faces ($A=0$): no flux of mass, $\Theta$ and momentum through
+them; the normal momentum on a closed face is zero. Free slip: there is no wall friction. In the shift the
+walls enter with their geometric area (top and flat ground 1, the ground below a cut cell 0).
+\item[Top] rigid lid at $H=300$~m with a sponge on $W$ above $z_D=200$~m,
+$\alpha(z)=\alpha_{\text{top}}\sin^2\!\bigl(\tfrac{\pi}{2}\tfrac{z-z_D}{H-z_D}\bigr)$, $\alpha_{\text{top}}=0.05$~s$^{-1}$,
+damping towards $W=0$ (part of the implicit acoustic operator).
+\item[Inflow] a building-free nudging strip at the east end of the periodic domain ($L_N=96$~m street, 192~m
+large): rates $\alpha_{\max}\sin^2(\pi\xi/L_N)$, $\alpha_{\max}=0.2$~s$^{-1}$, towards $\bar\rho u=\bar\rho U_0$,
+$v=0$, $w=0$ and $\rho\,\theta_{\text{ref}}(z)$; slow tendency. The strip removes the wake of the city so
+that the inflow at the west end is the undisturbed profile.
+\item[Initial state] the discrete hydrostatic column $\rho_a(z)$ for $\theta_{\text{ref}}(z)$, momentum
+$U_0\rho_a$, projected onto discretely divergence-free momenta: $\tilde DK\tilde D^T\lambda=\tilde DU_0$,
+$U=U_0-K\tilde D^T\lambda$, $K_f=\rho_f/(A_f\Delta z)$, solved by PCG with the vertical lines as
+preconditioner (host, memory $O(n)$; street domain 100~s at tolerance $10^{-10}$; large region at
+$10^{-6}$ with at most 400 iterations, the rest of the divergence is damped acoustically).
+\end{description}
+
+%======================================================================
+\section{Time stepping: Rosenbrock W-method}
+\subsection{ASAM form}
+Per step one approximation $W$ of the Jacobian at $q^n$,
+\[
+r_i=\dt\,N(Y_i)+\sum_{j<i}\beta_{ij}k_j,\qquad (I-\gamma\dt\,W)\,k_i=r_i,\qquad Y_{i+1}=q^n+\sum_{j\le i}\alpha_{ij}k_j,
+\]
+$Y_1=q^n$, $q^{n+1}=Y_{s+1}$. Ros2AMF: $s=2$, $\gamma=\tfrac12+\tfrac{\sqrt3}{6}$, $\alpha_{11}=\tfrac23$,
+$\alpha_{21}=\tfrac54$, $\alpha_{22}=\tfrac34$, $\beta_{21}=-\tfrac43$. It is a W-method: order 2 for any $W$
+(verified on stiff and non-stiff ODEs in the test suite).
+
+\subsection{The approximate Jacobian and its factorization}
+$W=J_{ac}+J_{adv}$ at $q^n$ with the coefficients $C(q^n)$, applied matrix-free on a \emph{twin model}: the
+same tile on a grid in which every fluid cell is masked,
+\begin{itemize}
+\item $J_{ac}$: the fast part over all faces (mass and $\Theta$ fluxes with the face $\theta_f$, pressure gradient,
+gravity, sponge); with the product form exactly the Jacobian of the fast part;
+\item $J_{adv}$: first-order upwind advection on all cells: $\Theta$ with the $\rho$ dependence of
+$\theta=\Theta/\rho$, the momenta by the shift technique ($a^\pm\delta M$, \code{jform = :partial}).
+\end{itemize}
+Approximate matrix factorization (\code{ros = :amf}):
+$(I-\gamma\dt W)\approx(I-\gamma\dt J_{ac})(I-\gamma\dt J_{adv})$, two solves per stage. After each solve
+$\rho$ and $\Theta$ of the solution are recomputed from the fluxes of its momenta, so that mass and $\Theta$ are
+conserved to round-off for any tolerance.
+
+\subsection{Gravity explicit in $W$ (\code{jgrav = :explicit})}
+$W$ need not contain all of $J$. With \code{jgrav = :explicit} the twin model has $g=0$: gravity stays in
+$N(Y)$ in every stage (the solution and the hydrostatic balance contain it fully), only the Newton-like
+correction does not see $g\rho'$. The omitted term is non-stiff ($g\dt/c\approx0.014$ at $\dt=0.5$~s, the
+buoyancy frequency $N$), and it removes the coupling of the acoustic system to $\rho$
+(Section~\ref{sec:mg}). On the hill test (stratified, $\dt=10$~s) the change is 4\,\% of the solution's
+change in 30~s, far inside the time error of the step (54\,\% against $\dt=0.625$~s); at $\dx=4$~m and
+$\dt=0.5$~s it is not measurable. (This is different from the split-explicit MIS small step, where explicit
+gravity was unstable.)
+
+\subsection{Prognostic pressure (\code{pvar = :p})}\label{sec:pvar}
+State $(\rho,U,V,W,\Theta,p)$; $N_p(q)=P_c\,N_\Theta(q)$ with the cell value $P_c=\gamma p(\Theta)/\Theta$
+(slow tendencies included, so $p$ is advected with the $\Theta$ fluxes), momenta with $-\delta p/h$. In $W$ the
+$p$ row is $P_c(q^n)$ times the $\Theta$ row. Hence in every stage solve
+\[
+k_p-P_ck_\Theta=r_p-P_cr_\Theta\quad\text{(pointwise, both AMF factors)},
+\]
+so $\Theta$ is not an unknown of the acoustic solve: the momenta see only $p$ (and $\rho$ through gravity), and
+$k_\Theta=r_\Theta+(k_p-r_p)/P_c$ afterwards. $p$ is not reset to $p(\Theta)$ (option \code{preset = true}
+does, as the moist MIS step); the drift $|p-p(\Theta)|/p$ is a time-discretization error (local error
+$\sim\dt^3$ per step), $3\cdot10^{-5}$ in the Leipzig run and not growing. In the dry case the prognostic
+pressure changes the pressure-gradient discretization ($\delta p$ instead of $P_f\delta\Theta$, a difference
+of $3\cdot10^{-3}$~m/s at $\dx=4$~m) but not the cost; its use is the moist model, where $p$ is not a function
+of $\Theta$ alone.
+
+\subsection{Alternative: split-explicit MIS}
+The same model runs with the split-explicit MIS scheme (ConvexMIS42, \code{ka\_mis\_step!}): HEVI small steps
+with the vertical implicit only in the mask (\code{vertical = :explicit}, $\Delta z\approx\dx$) and the masked
+AMF as the implicit solve of the small step. For the city regime ($c\dt/\dx\approx43$ at $\dt=0.5$~s) the
+Rosenbrock method is the choice of this note.
+
+%======================================================================
+\section{Linear algebra of the stage solves}
+\subsection{GMRES}
+Both factors are solved by right-preconditioned restarted GMRES (restart 30) on the packed interior of the tile,
+the operator applied matrix-free by the kernels of the twin model. Orthogonalization: classical Gram--Schmidt
+applied twice (CGS2: one matrix--vector product and one reduction of the coefficient vector per pass, as stable
+as modified Gram--Schmidt). The initial guess is the preconditioned right-hand side.
+
+\subsection{Stopping criterion in the acoustic energy norm}
+Euclidean relative tolerances mix pascal, kg/m$^3$ and momentum; a relative drop of the total residual says
+nothing about the pressure. The residual is weighted so that every component is a pressure:
+$\rho$ times $c^2$, $\Theta$ times $\partial p/\partial\Theta\approx\gamma R$, momenta times $c$ (acoustic
+impedance), $p$ times 1, $c^2=\gamma R\theta_0$. GMRES stops when
+\[
+\|r\|_E\le\max\bigl(\text{tol}\,\|b\|_E,\;\text{atol}\sqrt n\bigr),\qquad \text{tol}=10^{-3},\quad
+\text{atol}=10^{-4}\cdot\tfrac12\rho U_0^2,
+\]
+i.e.\ a drop of three orders or an RMS pressure residual of $10^{-4}$ of the dynamic pressure, whichever comes
+first (normalized by $\tfrac12\rho U^2$, not by the atmospheric pressure, so that the low-Mach pressure
+variations converge). Leipzig: 5.8 acoustic and 5.0 advection iterations per solve instead of 15 and 13 with a
+Euclidean $10^{-6}$; error after 20~s against a run at tolerance $10^{-10}$: $1.5\cdot10^{-3}$~m/s (peak speed
+31~m/s), $3.5\cdot10^{-3}$~K.
+
+\subsection{Advection factor}
+No preconditioner. A red--black Gauss--Seidel preconditioner on the masked upwind stencil (\code{adprec =
+:gs}) is available but counterproductive on the real geometry (23 instead of 13 iterations).
+
+%======================================================================
+\section{Acoustic multigrid}\label{sec:mg}
+\subsection{Schur reduction}
+$A=I-c\,J_{ac}$, $c=\gamma\dt$, in blocks of the thermodynamic unknowns $t$ and the momenta $m$:
+$A=\begin{pmatrix}I&A_{tm}\\A_{mt}&D_m\end{pmatrix}$, $D_m=1$ ($U$, $V$), $1+c\alpha$ ($W$, sponge). The
+exact Schur complement $S=I-c^2J_{tm}D_m^{-1}J_{mt}$ is a stencil per cell. The preconditioner:
+$\tilde r_t=r_t+cJ_{tm}D_m^{-1}r_m$, $x_t\approx S^{-1}\tilde r_t$ (one V-cycle),
+$x_m=D_m^{-1}(r_m+cJ_{mt}x_t)$; $J_{tm}$, $J_{mt}$ are applied by the kernels of the twin model.
+
+\subsection{Two forms of $S$}
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+& (\,$\rho$, $\Theta$) form \code{:mg} & pressure form \code{:mgp}\\
+\midrule
+unknowns per cell & $\rho$, $\Theta$ (or $\rho$, $p$) & $\Theta'\propto p'$ (or $p'$)\\
+nonzeros per cell & 20 (two rows: 7 on $\Theta$, 3 on $\rho$) & 7\\
+column solve & block tridiagonal, $2\times2$ blocks & scalar tridiagonal\\
+storage per cell and level & 32 values & 12 values\\
+exact for & gravity implicit in $W$ & gravity explicit in $W$\\
+\bottomrule
+\end{tabular}
+\end{center}
+The pressure gradient and the divergence couple only $\Theta$ (or $p$); $\rho$ enters $S$ only through gravity,
+$g\rho_f$ on the $z$-faces. In the pressure form gravity is written isentropically, $\rho'\approx\Theta'/\theta_f$
+($=p'/c^2$): the $\Theta$ row no longer couples to $\rho$, a scalar 7-point system
+\[
+\Theta'_c+c^2\frac{1}{V_c}\sum_f a_f\frac{P_f\theta_f}{h_f^2}\bigl(\Theta'_c-\Theta'_n\bigr)+\text{(vertical, sponge, gravity)}=\tilde r_c,
+\]
+after which $\rho$ follows from its row. With gravity implicit this is an approximation of the preconditioner
+only (GMRES runs on the exact $W$; hill: 7.9 against 5.9 iterations); with gravity explicit in $W$ there is
+no $\rho$ coupling and the scalar matrix is the exact Schur complement (identical iterations). With the
+prognostic pressure the unknown is $p'$ itself and the matrix differs only in the place of $\partial p/\partial\Theta$
+(cell value $P_c$ in front of the sum instead of $P_f$ inside).
+
+\subsection{Coarsening and smoother}
+\begin{itemize}
+\item Horizontal $2\times2$ coarsening of the columns while the tile sizes are even and at least 2; the
+vertical is not coarsened (it is solved exactly by the line smoother).
+\item Galerkin coarse operators $RSP$ with $R$ the sum over the four fine cells and $P=R^T$ (injection): the
+stencil pattern is kept, couplings to a neighbour inside the same coarse cell go to the diagonal; no coarse
+geometry is needed, the cut cells enter only through the fine stencil.
+\item Smoother: zebra (red--black by the global column index), the columns of one colour solved exactly by the
+(block) Thomas algorithm with the horizontal neighbours at their current values; $\nu=2$ sweeps before and
+after the coarse-grid correction, $\nu_c=20$ sweeps on the coarsest level; one V-cycle per preconditioner
+application.
+\end{itemize}
+
+\subsection{Agglomeration of the coarse levels}
+On several GPUs every zebra half sweep is a halo exchange; on the coarse levels the tiles shrink to a few
+columns and the V-cycle is pure latency (2 $\times$ 2 A100: 3.4 times slower than one GPU). Below
+\code{aggcols} (4096) global columns the levels are global on every rank: the stencil of the first global level
+is gathered once per step (allgather), the right-hand side once per V-cycle; the rest of the V-cycle runs on
+every rank without communication and each rank takes its part of the correction. The arithmetic is that of one
+GPU (identical iterations, results equal to $10^{-13}$). This halved the acoustic time on $2\times2$ GPUs; the
+fine-level exchanges remain.
+
+%======================================================================
+\section{Implementation on GPUs}
+\begin{itemize}
+\item KernelAbstractions.jl: the same kernels on the CPU and on CUDA GPUs (A100 on Levante).
+\item Horizontal decomposition into $p_x\times p_y$ tiles, one per MPI rank and GPU, one halo cell; the faces on
+a tile boundary are computed by the upwind tile and merged; GPU-aware MPI.
+\item Overlap of communication and computation (CGDycore pattern): non-blocking side exchanges; while a message
+is in flight the kernel that needs it runs on the core columns, after the receive on the ring of the first and
+last rows and columns.
+\item Rosenbrock driver \code{ka\_ros\_step!}: frozen data and multigrid setup once per step, then per stage
+$N(Y_i)$, the acoustic solve and the advection solve; wall-time breakdown in \code{CutRos.tsec}.
+\end{itemize}
+
+%======================================================================
+\section{The Leipzig cases}
+\subsection{Setup}
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+& street & large\\
+\midrule
+domain & $2304\times512\times300$ m & $4608\times2048\times300$ m\\
+grid & $576\times128\times29$ (2.1 M cells) & $1152\times512\times29$ (17.1 M cells)\\
+buildings & 1278 (8 district files) & 6330 (63 district files)\\
+cut cells / masked & 62940 / 166481 & 350623 / 927024\\
+nudging strip & 96 m & 192 m\\
+\bottomrule
+\end{tabular}
+\end{center}
+Both: $\dx=4$~m, levels 4~m up to 32~m then stretched to 300~m, sponge above 200~m, $U_0=5$~m/s westerly along
+the street, $N=0.01$~s$^{-1}$, $\dt=0.5$~s ($c\dt/\dx=43$, $U\dt/\dx=0.62$), Ros2AMF, energy criterion.
+
+\subsection{Cost on A100 (street domain, steps 21--40)}
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+variant & acoustic its & advection its & acoustic s & total s/step\\
+\midrule
+$\Theta$, \code{:mg}, Euclidean $10^{-6}$ & 15.3 & 13.0 & 0.57 & 0.83\\
+$\Theta$, \code{:mg}, gravity implicit & 5.8 & 5.0 & 0.235 & 0.375\\
+$\Theta$, \code{:mgp}, gravity implicit & 6.1 & 5.0 & 0.17 & 0.31\\
+$\Theta$, \code{:mgp}, gravity explicit (default) & 5.6 & 5.0 & 0.155 & \textbf{0.295}\\
+$p$, \code{:mg}, gravity implicit & 5.9 & 5.0 & 0.245 & 0.39\\
+$p$, \code{:mgp}, gravity explicit & 5.7 & 5.0 & 0.165 & 0.305\\
+$2\times2$ GPUs, $\Theta$, \code{:mgp}, explicit & 5.6 & 5.0 & 0.42 & 0.47\\
+\bottomrule
+\end{tabular}
+\end{center}
+One GPU needs 0.6~s of wall time per simulated second. On $2\times2$ GPUs the street domain (0.5~M cells per
+GPU) is too small: the advection factor scales by 3, the acoustic multigrid is latency bound by the halo
+exchange of every smoothing sweep.
+
+\subsection{Large region on $2\times2$ A100}
+\input{tab_large}
+
+\subsection{Lessons}
+\begin{enumerate}
+\item Real geometry needs small-cell removal and the closing of slit faces (thresholds 0.1).
+\item The acoustic factor dominates the cost; with gravity explicit in $W$ its Schur complement is scalar and
+exact (7 instead of 20 nonzeros per cell, $-34\,\%$ acoustic time).
+\item The stopping criterion must be a pressure: energy norm, relative drop $10^{-3}$ or $10^{-4}\cdot\frac12\rho U^2$.
+\item Several GPUs pay only with enough cells per GPU; the multigrid needs agglomeration of the coarse levels.
+\item Open: wall friction and a turbulence closure, the terrain of the city, fewer exchanges per smoothing sweep.
+\end{enumerate}
+
+%======================================================================
+\section{Usage}
+\begin{verbatim}
+# geometry (writes examples/out/leipzig_grid[_large].bin)
+julia -t 16 --project=examples examples/leipzig_eisenbahnstrasse.jl geometry
+# run on one GPU: T, dt, number of outputs
+BUILDINGS_GPU=1 julia --project=gpuenv examples/leipzig_eisenbahnstrasse.jl 600 0.5 12
+# 2 x 2 GPUs (Levante)
+LEIP_CASE=large LEIP_PX=2 LEIP_PY=2 BUILDINGS_GPU=1 srun -n 4 jobs/gpu_wrapper.sh -n 4 \
+    -e "julia --project=gpuenv examples/leipzig_eisenbahnstrasse.jl 900 0.5 18"
+\end{verbatim}
+Switches: \code{LEIP\_CASE} (street | large), \code{LEIP\_APREC} (mgp | mg), \code{LEIP\_JGRAV} (explicit |
+implicit), \code{LEIP\_PVAR} (theta | p), \code{LEIP\_TOL}, \code{LEIP\_ATOL}, \code{LEIP\_NORM} (energy |
+euclid), \code{LEIP\_ADPREC} (none | gs | jacobi), \code{LEIP\_AGG} (agglomeration threshold), \code{LEIP\_VMIN},
+\code{LEIP\_AMIN}, \code{LEIP\_U}, \code{LEIP\_NUDGE}, \code{LEIP\_PTOL}, \code{LEIP\_PMAXIT},
+\code{LEIP\_SCHEME} (ros | mis), \code{LEIP\_DIR} (CityGML directory). In the library:
+\code{CutKA(grid, dec; gas, sponge, nudge, jform, vertical, pvar)},
+\code{CutRos(m, s; aprec, aggcols, adprec, jgrav)}, \code{ros\_energy\_norm!},
+\code{ka\_ros\_step!(m, Q, dt, tab, w; tol, atol, preset)}.
+
+\end{document}
