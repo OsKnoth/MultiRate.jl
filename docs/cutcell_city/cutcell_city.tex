@@ -17,7 +17,8 @@ This note collects everything that enters the city-scale simulations with the GP
 volume and face fractions on Freudenthal tetrahedra, small-cell removal), the finite-volume discretization on
 the Arakawa C-grid (ASAM advection with virtual grid sizes, shift technique for the momenta, pressure gradient
 in product form or with a prognostic pressure), the boundary conditions (periodic sides, closed building walls,
-rigid lid with sponge, nudging strip), the Rosenbrock W-method Ros2AMF with approximate matrix factorization,
+rigid lid with sponge, nudging strip), the wall functions, surface energy balance and Smagorinsky
+closure after ASAM, the Rosenbrock W-method Ros2AMF with approximate matrix factorization,
 the matrix-free GMRES with an energy-norm stopping criterion, the geometric multigrid for the acoustic factor
 (Schur complement, Galerkin coarsening, zebra line smoother, agglomeration of the coarse levels) and the
 parallelization on several GPUs. The test case is the Eisenbahnstra\ss e in Leipzig at $\dx=4$~m
@@ -38,8 +39,10 @@ $\rho\mathbf u=(U,V,W)$ and $\Theta=\rho\theta$,
 p=p_{00}\Bigl(\frac{R\Theta}{p_{00}}\Bigr)^{\gamma}.
 \end{align*}
 No hydrostatic background state is subtracted anywhere (the full $\rho$, $p$ enter all terms).
-The model is inviscid: there is no surface drag, no wall function and no turbulence closure in
-\code{CutKA} (the building walls are free-slip). The initial state is a stably stratified atmosphere
+Without options the model is inviscid and the walls are free slip. Optional (Section~\ref{sec:wall}): the
+surface drag of the momenta and the sensible heat flux of the walls, roofs and the ground by log-law wall
+functions, a surface energy balance with conduction layers, sun, shadows and sky view factors, and the
+Smagorinsky--Lilly closure, all after ASAM (J\"ahn et al.\ 2015, GMD 8, 317). The initial state is a stably stratified atmosphere
 ($N=0.01$~s$^{-1}$, $\theta_0=300$~K) at rest relative to a uniform wind $U_0=5$~m/s.
 
 Variant \code{pvar = :p} (Section~\ref{sec:pvar}): the pressure is a sixth prognostic variable with the
@@ -203,6 +206,92 @@ $10^{-6}$ with at most 400 iterations, the rest of the divergence is damped acou
 \end{description}
 
 %======================================================================
+\section{Wall functions, surface energy balance and turbulence}\label{sec:wall}
+All three are slow tendencies: they are added to $S$ in \code{ka\_frozen\_data!}, i.e.\ evaluated at every
+internal stage $N(Y_i)$, explicitly; their linearization enters the advection factor of $W$
+(Section~\ref{sec:jt}).
+
+\subsection{Wall geometry and drag (\code{cut\_drag.jl}, ASAM \code{Wall\_Mod})}
+Every fluid cell with a wall gets the wall normal and area from the differences of its open face areas,
+$\mathbf n F_L=(A_x^+-A_x^-,\;A_y^+-A_y^-,\;A_z^+-A_z^-)$ (both faces of a direction closed: $2A$), the ground
+$k=1$ counts as closed, the lid as open (free slip). With the wall distance
+$d_L=\tfrac12\sqrt{(n_1\dx)^2+(n_2\Delta y)^2+(n_3\Delta z)^2}$ and the roughness length $z_0$,
+\[
+C_d=\Bigl(\frac{\kappa}{\max(\ln(d_L/z_0+1),\,0.1)}\Bigr)^2,\qquad
+\mathbf F=-\rho\,\frac{F_L}{V}\,C_d\,|\mathbf v_t|\,\bigl(\mathbf v-\mathbf n(\mathbf n\cdot\mathbf v)\bigr),\qquad \kappa=0.4 .
+\]
+As in ASAM (left and right cell momenta), the force acts on the left and right shifted velocities of the cell
+with their own values; the cell tendencies return to the faces with the volume weights of the advection
+(\code{shift\_back}, on all open faces including those of masked cells). The face control volume contains the
+neighbour cell, so the tendency of a small cut cell is diluted as by ASAM's flux distribution.
+
+\subsection{Surface energy balance (\code{cut\_surface.jl}, ASAM \code{DragCoeffWallRad})}
+Facets are the wall cells of the drag, classed by the normal (ground, wall, roof). The skin temperature is
+diagnosed at every stage by Newton's method from
+\[
+Q_{sw}+\varepsilon\bigl(\Psi L_\downarrow+(1-\Psi)\sigma T_a^4\bigr)-\varepsilon\sigma T_s^4
+-\rho c_p w_h\Bigl(\frac{T_s}{\pi}-\theta\Bigr)-k_1(T_s-T_1)=0,
+\]
+$w_h=C_h|\mathbf v_t|+10^{-6}$~m/s, $C_h$ from the same log law with the $P$ function of Jayatilleke
+($Pr=0.7$, $Pr_t=0.95$), $\pi=(p/p_{00})^\kappa$, $k_1=2\lambda/d_1$; the flux
+$\partial_t\Theta\mathrel{+}=\rho\,(F_L/V)\,w_h(T_s/\pi-\theta)$. After every step five conduction layers are
+advanced by implicit Euler (Dirichlet $T_s$ on top, indoor 295~K or deep soil 283~K below). Short-wave:
+$Q_{sw}=(1-\alpha)(s\,\max(0,\mathbf n\cdot\mathbf s)S_{dir}+\Psi S_{dif})$, the sun vector after ASAM,
+clear-sky radiation, the shadow $s$ by one ray per facet towards the sun and the sky view factor $\Psi$ by 64
+cosine-weighted rays, both on the cut-cell grid (a cut cell is solid below its plane); no reflections yet.
+Canyon $H/W=1$: $\Psi$ of the street 0.424 (analytic mean 0.414), of the walls 0.310 (0.293).
+
+\subsection{Smagorinsky--Lilly closure (\code{cut\_sgs.jl}, ASAM v2.7 Sect.~3.1)}
+\[
+\partial_t(\rho u_a)\mathrel{+}=\partial_b\bigl(\rho\nu(\partial_bu_a+\partial_au_b)\bigr),\quad
+\partial_t\Theta\mathrel{+}=\partial_b\Bigl(\frac{\rho\nu}{Pr}\partial_b\theta\Bigr),\quad
+\nu=\ell^2\max\Bigl(0,|S|^2-\frac{g}{\theta Pr}\partial_z\theta\Bigr)^{1/2},
+\]
+fully three-dimensional (all nine strain components, fluxes through all six faces), $Pr=1/3$,
+$\ell=C_s\Delta$, $\Delta=(\dx\,\Delta y\,\Delta z_k)^{1/3}$ with the factor of Scotti et al., and in the wall
+cells $\ell=\min(C_s\Delta,\kappa d_L)$. Cell velocities are the means of the shifted velocities; cell gradients
+are centred between connected fluid neighbours and one-sided next to a wall; face fluxes use the compact normal
+derivative and the mean of the cell gradients tangentially, only through open faces between two fluid cells.
+No SGS flux through walls, ground and lid: there the wall functions provide stress and heat flux.
+
+\emph{Note (difference to ASAM).} The normal derivative at a face is taken over the grid distance $\dx$
+($\Delta y$, $\Delta z_f$), also at cut faces. ASAM (\code{DiffusionComputeU}, \code{JacDiffusionCompute})
+uses the virtual distance $(V_L+V_R)/(2F)$ of the two cell volumes and the open face area $F$, i.e.\ the flux
+$2\rho\nu F^2/(V_L+V_R)\,(c_R-c_L)$, consistent with the virtual grid sizes $h=V/A$ of the advection. With
+$\dx$ the diffusion into small cut cells is weaker than in ASAM.
+
+\subsection{Transport/source part of $W$}\label{sec:jt}
+Following ASAM, $J_T=J_{AD}+J_S$: the advection factor contains, besides the upwind advection, the
+three-dimensional SGS diffusion (7-point Laplacian of each shifted velocity and of $\theta$ with the frozen
+face values of $\rho\nu$ and $\rho$; the cross terms $\partial_au_b$ are left out, as in ASAM) and the cell
+sources: the drag rate $(F_L/V)C_d|\mathbf v_t|$ on the shifted momenta and
+$\partial S_\Theta/\partial\Theta=(F_L/V)w_h(\pi^{-1}\,dT_s/d\theta-1)$ including the response of the skin
+temperature. These terms act only in the Rosenbrock factors (\code{parts = :advection, :full}); the MIS fast
+loop does not contain them.
+
+\subsection{Leipzig street, 600~s on one A100}
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+& $\bar u(10\,\text{m})$ & $\max u(10\,\text{m})$ & $\max|w|$ & s/step \\
+\midrule
+free slip & 1.85 & 18.11 & 7.11 & 0.32 \\
+drag ($z_0=0.1$ m), walls, roofs, ground & 1.72 & 17.51 & 5.46 & 0.33 \\
+drag, buildings only & 1.82 & 17.34 & 6.56 & 0.33 \\
+drag + surface energy balance (11 UTC, 21 June) & 2.29 & 17.43 & 8.05 & 0.36 \\
+drag + Smagorinsky ($C_s=0.2$) & 1.61 & 16.48 & 6.50 & 0.46 \\
+drag + surface energy balance + Smagorinsky & 2.18 & 16.38 & 7.24 & 0.49 \\
+\bottomrule
+\end{tabular}
+\end{center}
+With the energy balance alone (no closure) the heat stays in the wall cells; the Smagorinsky closure carries it
+into the canyons. The closure costs about 40\,\% (0.46 against 0.33~s per step): the SGS kernels with their
+halo exchanges in every $N(Y_i)$ and the diffusion in the advection factor (its share of the solver time rises
+from 36 to 47\,\%). Eddy viscosity on the rank-0 tile: maximum 1.2--1.5~m$^2$/s, mean 0.09--0.10~m$^2$/s;
+with sun the skin temperatures rise to 308~K (ground), 302.5~K (walls), 307~K (roofs) after 600~s, the
+layers start at the air temperature and need hours to spin up.
+
+%======================================================================
 \section{Time stepping: Rosenbrock W-method}
 \subsection{ASAM form}
 Per step one approximation $W$ of the Jacobian at $q^n$,
@@ -220,7 +309,8 @@ same tile on a grid in which every fluid cell is masked,
 \item $J_{ac}$: the fast part over all faces (mass and $\Theta$ fluxes with the face $\theta_f$, pressure gradient,
 gravity, sponge); with the product form exactly the Jacobian of the fast part;
 \item $J_{adv}$: first-order upwind advection on all cells: $\Theta$ with the $\rho$ dependence of
-$\theta=\Theta/\rho$, the momenta by the shift technique ($a^\pm\delta M$, \code{jform = :partial}).
+$\theta=\Theta/\rho$, the momenta by the shift technique ($a^\pm\delta M$, \code{jform = :partial}); with
+the options of Section~\ref{sec:wall} also the SGS diffusion, the drag and the surface heat (Section~\ref{sec:jt}).
 \end{itemize}
 Approximate matrix factorization (\code{ros = :amf}):
 $(I-\gamma\dt W)\approx(I-\gamma\dt J_{ac})(I-\gamma\dt J_{adv})$, two solves per stage. After each solve
@@ -404,7 +494,9 @@ exchange of every smoothing sweep.
 exact (7 instead of 20 nonzeros per cell, $-34\,\%$ acoustic time).
 \item The stopping criterion must be a pressure: energy norm, relative drop $10^{-3}$ or $10^{-4}\cdot\frac12\rho U^2$.
 \item Several GPUs pay only with enough cells per GPU; the multigrid needs agglomeration of the coarse levels.
-\item Open: wall friction and a turbulence closure, the terrain of the city, fewer exchanges per smoothing sweep.
+\item Wall friction, surface energy balance and the Smagorinsky closure are in (Section~\ref{sec:wall}).
+Open: reflections and long-wave exchange between facets, stability corrections of $C_h$, a TKE closure, the
+terrain of the city, fewer exchanges per smoothing sweep.
 \end{enumerate}
 
 %======================================================================
@@ -422,8 +514,10 @@ Switches: \code{LEIP\_CASE} (street | large), \code{LEIP\_APREC} (mgp | mg), \co
 implicit), \code{LEIP\_PVAR} (theta | p), \code{LEIP\_TOL}, \code{LEIP\_ATOL}, \code{LEIP\_NORM} (energy |
 euclid), \code{LEIP\_ADPREC} (none | gs | jacobi), \code{LEIP\_AGG} (agglomeration threshold), \code{LEIP\_VMIN},
 \code{LEIP\_AMIN}, \code{LEIP\_U}, \code{LEIP\_NUDGE}, \code{LEIP\_PTOL}, \code{LEIP\_PMAXIT},
-\code{LEIP\_SCHEME} (ros | mis), \code{LEIP\_DIR} (CityGML directory). In the library:
-\code{CutKA(grid, dec; gas, sponge, nudge, jform, vertical, pvar)},
+\code{LEIP\_SCHEME} (ros | mis), \code{LEIP\_DIR} (CityGML directory), \code{LEIP\_Z0} (roughness, 0: free slip),
+\code{LEIP\_DRAGGROUND}, \code{LEIP\_SURF}, \code{LEIP\_UTC}, \code{LEIP\_SMAG}, \code{LEIP\_CS}. In the library:
+\code{CutKA(grid, dec; gas, sponge, nudge, jform, vertical, pvar, drag, surface, smagorinsky)},
+\code{ka\_surface\_init!}, \code{ka\_surface\_step!}, \code{surface\_fields}, \code{eddy\_viscosity},
 \code{CutRos(m, s; aprec, aggcols, adprec, jgrav)}, \code{ros\_energy\_norm!},
 \code{ka\_ros\_step!(m, Q, dt, tab, w; tol, atol, preset)}.
 

@@ -19,7 +19,11 @@ const KAXP, KAXM, KAYP, KAYM, KAZP, KAZM = 7, 8, 9, 10, 11, 12
 """Slot of the cell velocity M_side/ρ of the shifted momentum (direction d, side 1 = L, 2 = R)."""
 @inline kvel(d, side) = 12 + 2 * (d - 1) + side
 const KPC = 19                                     # cell dp/dΘ (pvar = :p)
-const NCC = 19
+# Jacobian of the transport/source part (ASAM J_T = J_AD + J_S, Jähn et al. 2015 Sect. 2.4) in the advection factor of
+# the Rosenbrock W (parts = :advection, :full): face SGS coefficients ρν of the x-, y-, z-faces (open faces between two
+# fluid cells), 1/ρ and 1/Pr of the cells, the drag rate β|v_t| of the shifted momenta, ∂S_Θ/∂Θ of the surface heat flux
+const KDX, KDY, KDZ, KIR, KIP, KDR, KHT = 20, 21, 22, 23, 24, 25, 26
+const NCC = 26
 
 # ------------------------------------------------------------------ tile geometry
 
@@ -151,6 +155,12 @@ advection = :bicgstab | :jacobi | :hostlu, tol, maxit)` (cut_mask.jl). `vertical
 gravity implicit in every column; for Δz ≪ Δx, hills) or `:explicit` (implicit only on the faces of the masked cells,
 outside the mask all three directions explicit in the Verlet sub-steps, gravity explicit everywhere; for Δz ≈ Δx,
 buildings). `pvar = :p`: the pressure as a sixth prognostic variable (state slot CP; Rosenbrock only, `CutRos`).
+`drag = (; z0 = 0.1, ground = true)`: surface drag of the momenta at the walls and the ground as ASAM (log-law C_d with
+roughness length z0, cut_drag.jl), explicit in the slow part; `nothing` (default): free slip. `surface = (; ground,
+wall, roof, forcing, nrays)` (with drag): the surface energy balance (cut_surface.jl: skin temperature at every stage,
+sensible heat flux into Θ, conduction layers by `ka_surface_step!` after every step, sun and shadows); start with
+`ka_surface_init!(m, Q)`. `smagorinsky = FV3D.Smagorinsky(; cs, Pr, stability, scotti, ν0, νmax)`: the
+Smagorinsky–Lilly SGS model of ASAM (cut_sgs.jl; wall cells ℓ = min(C_s Δ, κ d_L) with the drag), explicit in S.
 """
 struct CutKA{G<:CutGrid,D<:AbstractDecomp,A1,W<:CutWork}
     grid::G
@@ -169,12 +179,17 @@ struct CutKA{G<:CutGrid,D<:AbstractDecomp,A1,W<:CutWork}
     mprec::Base.RefValue{Any}                      # prec = :mask: the masked AMF preconditioner (cut_mask.jl)
     nudge::Any                                     # nudging zone: rates (cells, x-, y-faces) and profiles on the device
     pv::Bool                                       # pvar = :p: pressure as a prognostic variable (CP)
+    drag::Any                                      # surface drag (cut_drag.jl) or nothing (free slip)
+    surf::Any                                      # surface energy balance (cut_surface.jl) or nothing
+    sgs::Any                                       # Smagorinsky subgrid-scale model (cut_sgs.jl) or nothing
 end
 """Number of state variables: 5 (ρ, U, V, W, Θ) or 6 (and p, pvar = :p)."""
 nvc(m::CutKA) = m.pv ? NVC + 1 : NVC
 _svars(m::CutKA) = m.pv ? (CR, CU, CV, CW, CT, CP) : (CR, CU, CV, CW, CT)
 function CutKA(g::CutGrid, dec::AbstractDecomp = SerialDecomp(); gas::Gas = Gas(), sponge = nothing, jform::Symbol = :partial,
-               prec::Symbol = :columns, nudge = nothing, vertical::Symbol = :implicit, mask = (;), pvar::Symbol = :theta)
+               prec::Symbol = :columns, nudge = nothing, vertical::Symbol = :implicit, mask = (;), pvar::Symbol = :theta,
+               drag = nothing, surface = nothing, smagorinsky = nothing)
+    surface !== nothing && drag === nothing && error("surface needs drag (wall geometry and roughness)")
     jform in (:partial, :conservative) || error("jform: :partial or :conservative")
     pvar in (:theta, :p) || error("pvar: :theta or :p")
     pvar === :p && prec === :mask && error("pvar = :p: Rosenbrock only (no masked small step)")
@@ -193,7 +208,7 @@ function CutKA(g::CutGrid, dec::AbstractDecomp = SerialDecomp(); gas::Gas = Gas(
     z3() = KA.zeros(be, Float64, g.nxh, g.nyh, g.nz + 1)
     z4(n) = KA.zeros(be, Float64, g.nxh, g.nyh, g.nz + 1, n)
     work = CutWork(z3(), z3(), z3(), z3(), z3(), z4(4), z4(6), z4(6), z4(7), z4(7), z4(6), z4(6), z3(), z3(), z3())
-    dd = KA.allocate(be, Float64, g.nz + 1); copyto!(dd, damp)
+    dd_damp = KA.allocate(be, Float64, g.nz + 1); copyto!(dd_damp, damp)
     init_exchange!(dec, g, max(NVC + 5, NCC))
     nd = nothing
     if nudge !== nothing
@@ -206,8 +221,11 @@ function CutKA(g::CutGrid, dec::AbstractDecomp = SerialDecomp(); gas::Gas = Gas(
         nd = (αc = dev([a(xc(I)) for I in 1:g.nxh+1, J in 1:g.nyh+1]), αx = dev([a(xf(I)) for I in 1:g.nxh+1, J in 1:g.nyh+1]),
               u = prof(nudge.u), v = prof(get(nudge, :v, 0.0)), θ = prof(nudge.θ))
     end
-    mk = CutKA(g, dec, gas, dd, KA.zeros(be, Float64, g.nz + 1), jform === :conservative, work, Int[], Int[], prec, prec === :amf ? CutAMF(g, gas) : nothing, Ref{Any}(nothing),
-                 vertical === :implicit, Ref{Any}(nothing), nd, pvar === :p)
+    dr = drag === nothing ? nothing : cut_drag(g; drag...)
+    mk = CutKA(g, dec, gas, dd_damp, KA.zeros(be, Float64, g.nz + 1), jform === :conservative, work, Int[], Int[], prec, prec === :amf ? CutAMF(g, gas) : nothing, Ref{Any}(nothing),
+                 vertical === :implicit, Ref{Any}(nothing), nd, pvar === :p,
+                 dr, surface === nothing ? nothing : cut_surface(g, dr; surface...),
+                 smagorinsky === nothing ? nothing : cut_sgs(g, smagorinsky))
     prec === :mask && (mk.mprec[] = MaskAMF(mk; mask...))
     return mk
 end
@@ -420,7 +438,17 @@ function ka_frozen_data!(Cf, S, m::CutKA, Q)
     exchange!(dec, w.TT, g, (2, 4))
     _launch!(m, _kc_shiftback!, (nxl, nyl, nz), S, w.TT, G, nz)
     m.nudge === nothing || _ka_nudge!(S, m, m.nudge, Q, G)
+    (m.drag === nothing && m.sgs === nothing) || _launch!(m, _kc_irho!, (nxh, nyh, nz), Cf, Q, G)
+    m.drag === nothing || _ka_drag!(S, Cf, m, Q, G)
+    m.surf === nothing || _ka_heat!(S, Cf, m, Q)
+    m.sgs === nothing || _ka_sgs!(S, Cf, m, Q, G)
     return Cf, S
+end
+
+"""1/ρ of the fluid cells of the tile (Cf KIR, halo included; Jacobian of the SGS diffusion)."""
+@kernel function _kc_irho!(Cf, @Const(Q), G)
+    I, J, k = @index(Global, NTuple)
+    @inbounds Cf[I, J, k, KIR] = G.Vf[I, J, k] > 0 ? 1 / Q[I, J, k, CR] : 0.0
 end
 
 """S += nudging tendencies on the interior (FV3D `nudge!`): U, V, W towards ρ̄ u_t, ρ̄ v_t, 0, Θ towards ρ θ_t."""
@@ -505,7 +533,7 @@ end
 
 """Implicit part without the masked momentum advection on the interior: vertical fluxes, vertical pressure gradient and
 gravity, the fluxes and pressure gradients through the masked x-, y-faces and the masked θ transport."""
-@kernel function _kc_vertical!(out, @Const(Z), @Const(Cf), G, dx, dy, nz, grav, ac, tr, damp, vimp, pv, RG)
+@kernel function _kc_vertical!(out, @Const(Z), @Const(Cf), G, dx, dy, nz, grav, ac, tr, damp, vimp, pv, jad, RG)
     ic, k = @index(Global, NTuple)
     I, J = _cIJ(RG, ic)
     @inbounds begin
@@ -540,6 +568,15 @@ gravity, the fluxes and pressure gradients through the masked x-, y-faces and th
         if tr && k < nz && _mfz(G, I, J, k + 1)
             oΘ -= s * fθ(Cf[I, J, k+1, KAZP], Cf[I, J, k+1, KAZM], Cf[I, J, k+1, KθZ], (I, J, k), (I, J, k + 1)) / dz
         end
+        if tr && jad && G.Vf[I, J, k] > 0             # J_AD: SGS diffusion of θ = Θ/ρ (frozen ρν, ρ); J_S: surface heat
+            θc = Z[I, J, k, CT] * Cf[I, J, k, KIR]
+            dθ(Kf, A, l) = Kf * A * (Z[l..., CT] * Cf[l..., KIR] - θc)
+            d = (dθ(Cf[I+1, J, k, KDX], G.Ax[I+1, J, k], (I + 1, J, k)) + dθ(Cf[I, J, k, KDX], G.Ax[I, J, k], (I - 1, J, k))) / (dx * dx) +
+                (dθ(Cf[I, J+1, k, KDY], G.Ay[I, J+1, k], (I, J + 1, k)) + dθ(Cf[I, J, k, KDY], G.Ay[I, J, k], (I, J - 1, k))) / (dy * dy)
+            k < nz && (d += dθ(Cf[I, J, k+1, KDZ], G.Az[I, J, k+1], (I, J, k + 1)) / (G.dzf[k+1] * dz))
+            k > 1 && (d += dθ(Cf[I, J, k, KDZ], G.Az[I, J, k], (I, J, k - 1)) / (G.dzf[k] * dz))
+            oΘ += s * Cf[I, J, k, KIP] * d + Cf[I, J, k, KHT] * Z[I, J, k, CT]
+        end
         out[I, J, k, CR] = oρ; out[I, J, k, CT] = oΘ
         pv && (out[I, J, k, CP] = Cf[I, J, k, KPC] * oΘ)
         oU, oV = ac ? _cmomentum_h(Z, Cf, G, dx, dy, I, J, k, 2, pv) : (0.0, 0.0)
@@ -567,7 +604,7 @@ end
 
 """Upwind transport of the shifted momenta in the interior cells (FV3D `upwind_transport!`) and, with `complete`, the
 rest of the Jacobian (FV3D `_mom_complete!`)."""
-@kernel function _kc_mtransport!(T, @Const(M), @Const(Z), @Const(Cf), G, dx, dy, nz, complete, RG)
+@kernel function _kc_mtransport!(T, @Const(M), @Const(Z), @Const(Cf), G, dx, dy, nz, complete, jad, RG)
     ic, k = @index(Global, NTuple)
     I, J = _cIJ(RG, ic)
     @inbounds begin
@@ -596,7 +633,17 @@ rest of the Jacobian (FV3D `_mom_complete!`)."""
                 k < nz && (t -= fc(Cf[I, J, k+1, KAZP], Cf[I, J, k+1, KAZM], G.Az[I, J, k+1], Z[I, J, k+1, CW], (I, J, k),
                                    (I, J, k + 1)) / dz)
             end
-            T[I, J, k, sl] = t * s
+            dr = 0.0
+            if jad && G.Vf[I, J, k] > 0               # J_AD: SGS diffusion of the shifted velocities; J_S: the drag
+                uc = M[I, J, k, sl] * Cf[I, J, k, KIR]
+                du(Kf, A, l) = Kf * A * (M[l..., sl] * Cf[l..., KIR] - uc)
+                t += (du(Cf[I+1, J, k, KDX], G.Ax[I+1, J, k], (I + 1, J, k)) + du(Cf[I, J, k, KDX], G.Ax[I, J, k], (I - 1, J, k))) / (dx * dx) +
+                     (du(Cf[I, J+1, k, KDY], G.Ay[I, J+1, k], (I, J + 1, k)) + du(Cf[I, J, k, KDY], G.Ay[I, J, k], (I, J - 1, k))) / (dy * dy)
+                k < nz && (t += du(Cf[I, J, k+1, KDZ], G.Az[I, J, k+1], (I, J, k + 1)) / (G.dzf[k+1] * dz))
+                k > 1 && (t += du(Cf[I, J, k, KDZ], G.Az[I, J, k], (I, J, k - 1)) / (G.dzf[k] * dz))
+                dr = Cf[I, J, k, KDR] * M[I, J, k, sl]
+            end
+            T[I, J, k, sl] = t * s - dr
         end
     end
 end
@@ -643,19 +690,20 @@ function ka_vertical!(out, m::CutKA, Cf, Z; halo::Bool = false, parts::Symbol = 
     G = _geo(g)
     nz = g.nz
     ac, tr = parts !== :advection, parts !== :acoustic   # :acoustic, :advection (Rosenbrock AMF factors), :all
+    jad = parts === :advection || parts === :full         # Rosenbrock W: SGS diffusion, drag, surface heat (J_T)
     damp = sponge ? m.damp : m.zdamp
     core, ring = CutRegion(g, :core), CutRegion(g, :ring)
     hz = halo ? start_halo!(dec, Z, g, _svars(m)) : nothing
     for R in (core, ring)
         R === ring && finish_halo!(dec, hz)
-        _launch_r!(m, _kc_vertical!, R, nz, out, Z, Cf, G, g.dx, g.dy, nz, m.gas.g, ac, tr, damp, m.vimp, m.pv)
+        _launch_r!(m, _kc_vertical!, R, nz, out, Z, Cf, G, g.dx, g.dy, nz, m.gas.g, ac, tr, damp, m.vimp, m.pv, jad)
         tr && _launch_r!(m, _kc_mshift!, R, nz, w.M, Z, G, nz)
     end
     tr || return out
     hm = start_halo!(dec, w.M, g, (1, 2, 3, 4, 5, 6))
     for R in (core, ring)
         R === ring && finish_halo!(dec, hm)
-        _launch_r!(m, _kc_mtransport!, R, nz, w.T, w.M, Z, Cf, G, g.dx, g.dy, nz, m.complete)
+        _launch_r!(m, _kc_mtransport!, R, nz, w.T, w.M, Z, Cf, G, g.dx, g.dy, nz, m.complete, jad)
     end
     ht = start_halo!(dec, w.T, g, (2, 4))
     for R in (core, ring)
@@ -1193,6 +1241,7 @@ function ka_run!(m::CutKA, q, Δt, nsteps; tab::MISTableau, nsub::Int = 12, tol:
     w = CutMISWork(m, nstages(tab))
     for n in 1:nsteps
         ka_mis_step!(m, q, Δt, tab, w; nsub, tol, krylov, smdiv)
+        m.surf === nothing || ka_surface_step!(m, Δt)
         monitor !== nothing && n % every == 0 && monitor(n, q)
     end
     return q

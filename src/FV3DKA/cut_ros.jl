@@ -131,6 +131,7 @@ function ka_ros_run!(m::CutKA, Q, Δt, nsteps; tab::RosTableau, tol::Real = 1e-8
     w = CutRos(m, tab.s; aprec, adprec, jgrav)
     for n in 1:nsteps
         ka_ros_step!(m, Q, Δt, tab, w; tol, ros, preset)
+        m.surf === nothing || ka_surface_step!(m, Δt)
         monitor !== nothing && n % every == 0 && monitor(n, Q)
     end
     return Q, w

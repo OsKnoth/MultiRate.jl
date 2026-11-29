@@ -26,6 +26,14 @@
 # Acoustic factor: LEIP_APREC = mgp (default, scalar pressure matrix) | mg ((ρ, Θ) Schur); LEIP_JGRAV = explicit
 # (default: gravity in N(Y) only, not in W; the scalar matrix is then the exact Schur complement) | implicit;
 # LEIP_PVAR = theta (default) | p (pressure as a prognostic variable).
+# Surface drag (ASAM wall functions, FV3DKA/cut_drag.jl): LEIP_Z0 roughness length [m] of the walls, roofs and the
+# ground (default 0.1; 0: free slip everywhere), LEIP_DRAGGROUND = 1 (default) | 0 (free-slip ground, drag only on the
+# buildings).
+# Surface energy balance (FV3DKA/cut_surface.jl, needs the drag): LEIP_SURF = 1 (skin temperatures of ground, walls and
+# roofs at every stage, sensible heat flux into Θ, conduction layers, clear-sky sun of 21 June with shadows and sky view
+# factors), LEIP_UTC = UTC hour at t = 0 (default 11).
+# LEIP_SMAG = 1: Smagorinsky–Lilly SGS model of ASAM (FV3DKA/cut_sgs.jl, C_s = LEIP_CS = 0.2, wall-damped length), explicit
+# in N(Y) with its frozen diffusion (and the drag and surface-heat sources) in the advection factor of the Rosenbrock W.
 
 using MultiRate, Printf, LinearAlgebra, SparseArrays, Serialization, KernelAbstractions
 const ONGPU = get(ENV, "BUILDINGS_GPU", "0") == "1"
@@ -114,9 +122,17 @@ rtol = parse(Float64, get(ENV, "LEIP_TOL", "1e-3"))                 # relative t
 enorm = get(ENV, "LEIP_NORM", "energy") == "energy"                 # energy: residuals in Pa (ρ c², Θ γR, m c)
 atolp = parse(Float64, get(ENV, "LEIP_ATOL", "1e-4"))                  # absolute RMS residual / dynamic pressure ρU²/2
 tag = get(ENV, "LEIP_TAG", "")
+z0 = parse(Float64, get(ENV, "LEIP_Z0", "0.1"))                       # roughness length of the drag (0: free slip)
+dground = get(ENV, "LEIP_DRAGGROUND", "1") == "1"
+surf = get(ENV, "LEIP_SURF", "0") == "1" && z0 > 0
+utc = parse(Float64, get(ENV, "LEIP_UTC", "11"))
+smag = get(ENV, "LEIP_SMAG", "0") == "1"
+cs = parse(Float64, get(ENV, "LEIP_CS", "0.2"))
 @root @printf("grid %d × %d × %d, %d cut cells, %d masked; U %.1f m/s, Δt %.2f s, c Δt/Δx %.1f, U Δt/Δx %.2f, scheme %s, %d × %d %s, pvar %s, gravity in W %s, acoustic %s, advection preconditioner %s (%d sweeps), tol %.0e, norm %s, atol %.0e ρU²/2\n",
         g3.nx, g3.ny, g3.nz, count(0 .< g3.Vf .< 1), count(g3.mask), U0, Δt, 347Δt / Δx, U0 * Δt / Δx, scheme, PX, PY,
         ONGPU ? "GPUs" : "CPU tiles", pvar, jgrav, aprec, adprec, sweeps, rtol, enorm ? "energy" : "euclid", atolp)
+@root smag && @printf("Smagorinsky: C_s = %.2f\n", cs)
+@root @printf("surface drag: %s\n", z0 > 0 ? @sprintf("z0 = %.3g m, %s", z0, dground ? "walls, roofs and ground" : "buildings only") : "none (free slip)")
 flush(stdout)
 
 # ------------------------------------------------------------------ model and initial state
@@ -154,9 +170,20 @@ else
 end
 kw = (gas, sponge = (200.0, 0.05), nudge = nud, jform = :partial, vertical = scheme == "ros" ? :implicit : :explicit,
       prec = scheme == "ros" ? :columns : :mask,
-      mask = scheme == "ros" ? (;) : (acoustic = :cg, advection = :gs, sweeps = 1, outer = :none, momenta = :krylov), pvar)
+      mask = scheme == "ros" ? (;) : (acoustic = :cg, advection = :gs, sweeps = 1, outer = :none, momenta = :krylov), pvar,
+      drag = z0 > 0 ? (; z0, ground = dground) : nothing,
+      surface = surf ? (; forcing = K.SolarForcing(t0 = utc * 3600.0), nrays = 64) : nothing,
+      smagorinsky = smag ? F3.Smagorinsky(; cs) : nothing)
 m = PAR ? K.CutKA(cgrid, dec; kw...) : K.CutKA(cgrid; kw...)
 Q = K.ka_state(m, g3, q0)
+if surf
+    K.ka_surface_init!(m, Q)
+    r = K.ka_radiation!(m)
+    sfi = K.surface_fields(m)
+    @root @printf("surface: %d facets (ground %d, walls %d, roofs %d), mean SVF %.2f / %.2f / %.2f, sun %s, S_dir %.0f, S_dif %.0f W/m², lit %d\n",
+                  length(sfi.cls), (count(==(c), sfi.cls) for c in 1:3)..., (sum(sfi.svf[sfi.cls .== c]) / max(1, count(==(c), sfi.cls)) for c in 1:3)...,
+                  round.(r.sun, digits = 3), r.Sdir, r.Sdif, r.lit)
+end
 tabr = TS.ros_tableau(:Ros2AMF)
 wr = scheme == "ros" ? K.CutRos(m, tabr.s; aprec, adprec, jgrav, sweeps, aggcols = parse(Int, get(ENV, "LEIP_AGG", "4096"))) : nothing
 scheme == "ros" && enorm && K.ros_energy_norm!(wr)
@@ -174,6 +201,7 @@ tw = @elapsed for n in 1:nsteps
     else
         K.ka_mis_step!(m, Q, Δt, tab, w; nsub, tol = 1e-8)
     end
+    surf && K.ka_surface_step!(m, Δt)
     if n % max(1, nsteps ÷ nout) == 0 || n == nsteps
         q = gstate(Q)
         if RANK == 0
@@ -189,6 +217,15 @@ tw = @elapsed for n in 1:nsteps
             ia, id = wr.its[1:2:end], wr.its[2:2:end]
             @printf("              GMRES its per solve: acoustic %.1f (%d … %d), advection %.1f (%d … %d); wall s: setup %.1f, N(Y) %.1f, acoustic %.1f, advection %.1f\n",
                     sum(ia) / length(ia), extrema(ia)..., sum(id) / length(id), extrema(id)..., wr.tsec...)
+        end
+        if smag
+            νt = K.eddy_viscosity(m, Q)
+            @printf("              eddy viscosity max %.2f, mean %.3f m²/s (rank 0 tile)\n", maximum(νt), sum(νt) / count(>(0), νt))
+        end
+        if surf
+            sfo = K.surface_fields(m)
+            mT(c) = (v = sfo.Ts[sfo.cls .== c]; isempty(v) ? NaN : sum(v) / length(v))
+            @printf("              T_s mean ground %.1f, walls %.1f, roofs %.1f K, max %.1f K (rank 0 tile)\n", mT(1), mT(2), mT(3), maximum(sfo.Ts))
         end
         pvar === :p && @printf("              max |p - p(Θ)|/p (rank 0 tile) %.1e\n", K.pressure_defect(m, Q))
         any(isnan, q) && error("NaN at step $n")
