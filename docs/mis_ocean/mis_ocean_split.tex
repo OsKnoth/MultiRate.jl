@@ -1,0 +1,616 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{hyperref}
+\usepackage{xurl}\sloppy
+
+\newcommand{\dt}{\Delta t}
+\newcommand{\dx}{\Delta x}
+\newcommand{\ub}{\bar u}
+
+\title{Multirate infinitesimal step (MIS) methods for the\\
+barotropic--baroclinic splitting of a linear layered ocean}
+\author{}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+In the atmosphere, MIS methods are analysed with the linear advection--acoustic system. The ocean analogue
+is a linearised multi-layer shallow-water system: the external (barotropic) gravity wave is the fast
+mode, and internal waves plus advection are slow. We write down MIS with frozen slow tendencies
+for this system, study three ways of splitting it, and run a 20-layer linear model for
+60 days against the exact solution of the semi-discrete system. There are two main findings.
+(i) The splitting has to put the \emph{whole} barotropic part into the fast system, including interface
+stretching and advection of $(\ub,\eta)$. Otherwise slow terms act on fast-oscillating fields and
+the scheme is unstable.
+(ii) MIS schemes with $\alpha,\gamma\neq0$ are not exact for the purely fast problem. MIS2 damps
+the barotropic mode strongly, which explains an energy loss of about 30\%. MIS4a becomes unstable
+for $\omega\dt>28.8$, a range the ocean barotropic mode reaches easily but atmospheric
+acoustic modes rarely do.
+\end{abstract}
+
+%=====================================================================
+\section{Model problem}
+%=====================================================================
+We consider an $x$--$z$ slice that is periodic in $x$ and has $N$ layers of thickness $H_k$, with total depth $H=\sum_k H_k$,
+a constant background flow $U$, and reduced gravities $g'_m=g\,\Delta\rho_m/\rho_0$ across the internal
+interfaces $m=1,\dots,N-1$. The unknowns are the layer velocities $u_k$, the surface elevation
+$\eta\equiv\zeta_0$ and the interface displacements $\zeta_m$. The linear hydrostatic Boussinesq equations are
+\begin{align}
+\partial_t u_k &= -U\partial_x u_k - \partial_x p_k, &
+p_k &= g\eta + \sum_{m=1}^{k-1} g'_m \zeta_m, \label{eq:mom}\\
+\partial_t \zeta_m &= -U\partial_x \zeta_m - \partial_x \sum_{j>m} H_j u_j, &
+m &= 0,\dots,N-1 . \label{eq:cont}
+\end{align}
+For $m=0$ this is $\partial_t\eta=-U\partial_x\eta-H\partial_x\ub$, with $\ub=H^{-1}\sum_k H_k u_k$.
+We discretise in space on a C-grid ($u$ at faces, $\zeta$ at cell centres), using second-order gradient and
+divergence and third-order upwind advection.
+Writing $D_m=\sum_{j>m}H_j$ for the depth below interface $m$ (so $D_0=H$), the barotropic part of the interface motion is
+$\zeta_m^{\mathrm{bt}}=(D_m/H)\,\eta$, as in $z^*$ or layered models.
+
+The external and first internal wave speeds are $c_0\approx\sqrt{gH}$ and $c_1\ll c_0$. For the
+20-layer configuration used below ($H=4000$\,m, $N^2=N_0^2e^{z/1000\,\mathrm{m}}$,
+$N_0=5\times10^{-3}\,\mathrm{s^{-1}}$) we get $c_0=198$\,m/s, $c_1=2.9$\,m/s and $c_2=1.4$\,m/s.
+
+\paragraph{Analogy with the atmospheric test.}
+\begin{center}\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lll}
+\toprule
+ & atmosphere (advection--acoustic) & ocean (layered SWE) \\
+\midrule
+fast & acoustic waves, $c_s\approx340$ m/s & external gravity wave, $\sqrt{gH}\approx200$ m/s\\
+slow & advection $U$ & internal waves $c_1\approx1$--$3$ m/s, advection $U$\\
+fast system lives on & full 3D grid (term splitting) & 2D depth mean (mode splitting)\\
+splitting & exact by terms & inexact (depth mean $\neq$ external mode)\\
+typical $\omega_{\mathrm{fast}}\dt$ & $\lesssim 5$--$10$ & up to $\approx 70$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%=====================================================================
+\section{Splittings}
+%=====================================================================
+We write the semi-discrete system as $y'=f(y)+g(y)$, with $f$ slow and $g$ fast. In every variant $g$ changes $u_k$ only by a
+depth-independent increment, so $u'_k=u_k-\ub$ is untouched by the fast system.
+
+\begin{description}
+\item[\texttt{depthavg} (naive):]
+$g:\ \partial_t u_k=-g\partial_x\eta,\quad \partial_t\eta=-H\partial_x\ub,\quad \partial_t\zeta_{m\ge1}=0.$
+\item[\texttt{zstar}:] as above, plus the interfaces follow the barotropic motion,
+$\partial_t\zeta_m \mathrel{+}= (D_m/H)\,\partial_t\eta|_{g}$.
+\item[\texttt{zstar\_adv} (recommended):] as \texttt{zstar}, plus the advection of the barotropic
+variables, $-U\partial_x\ub$ and $-U\partial_x\eta$, is also included in $g$.
+\end{description}
+In each case $f=F-g$, where $F$ is the full right-hand side. With \texttt{zstar\_adv}, the slow part acts only on baroclinic
+quantities, $f_u=-U\partial_x u'_k-\partial_x p_k^{\mathrm{bc}}$ and
+$f_{\zeta_m}=-U\partial_x(\zeta_m-\tfrac{D_m}{H}\eta)-\partial_x(T_m-D_m\ub)$ with $T_m=\sum_{j>m}H_ju_j$.
+The only remaining coupling is the small $O(g'/g)$ baroclinic pressure from $\zeta^{\mathrm{bt}}$.
+
+%=====================================================================
+\section{MIS with frozen slow tendencies}
+%=====================================================================
+We follow Wensch, Knoth \& Galant (2009) and Knoth \& Wensch (2014). The scheme is defined by lower-triangular $\alpha,\beta,\gamma$, with
+$d_i=\sum_j\beta_{ij}$. Stage $Y_1=y^n$; for $i=2,\dots,s+1$:
+\begin{align}
+Z_i(0) &= y^n + \sum_{j<i}\alpha_{ij}\,(Y_j-y^n),\label{eq:mis1}\\
+\frac{dZ_i}{d\tau} &= \underbrace{\frac{1}{d_i}\sum_{j<i}\Big[\frac{\gamma_{ij}}{\dt}(Y_j-y^n)+\beta_{ij}f(Y_j)\Big]}_{F_i\ \text{(frozen)}}
++ g(Z_i),\qquad \tau\in[0,d_i\dt],\label{eq:mis2}\\
+Y_i &= Z_i(d_i\dt),\qquad y^{n+1}=Y_{s+1}.\label{eq:mis3}
+\end{align}
+Wicker--Skamarock RK3 is the special case $\alpha=\gamma=0$, $\beta=\mathrm{diag}(1/3,1/2,1)$.
+
+\begin{algorithm}[h]
+\caption{One MIS step for the layered ocean (split \texttt{zstar\_adv})}
+\begin{algorithmic}[1]
+\State $Y_1\gets(u^n,\zeta^n)$
+\For{$i=2,\dots,s+1$}
+  \State $R_{i-1}\gets f(Y_{i-1})$ \Comment{slow: baroclinic pressure, advection of $u',\zeta^{\mathrm{bc}}$}
+  \State $Z\gets y^n+\sum_{j<i}\alpha_{ij}(Y_j-y^n)$
+  \State $F\gets d_i^{-1}\sum_{j<i}\big[\gamma_{ij}(Y_j-y^n)/\dt+\beta_{ij}R_j\big]$
+  \State split $F$ into $\bar F_u=H^{-1}\sum_kH_kF_{u_k}$, $F_\eta$, and the rest
+  \State \textbf{3D slow variables:} $u'_k\gets u'_k+d_i\dt\,(F_{u_k}-\bar F_u)$, \quad
+         $\zeta^{\mathrm{bc}}_m\gets\zeta^{\mathrm{bc}}_m+d_i\dt\,(F_{\zeta_m}-\tfrac{D_m}{H}F_\eta)$
+  \State \textbf{2D fast system} on $[0,d_i\dt]$, with $M_i=\lceil n_s d_i\rceil$ substeps $\delta\tau=d_i\dt/M_i$:
+  \For{$k=1,\dots,M_i$} \Comment{forward--backward}
+     \State $\ub\gets\ub+\delta\tau\,(-g\partial_x\eta-U\partial_x\ub+\bar F_u)$
+     \State $\eta\gets\eta+\delta\tau\,(-H\partial_x\ub-U\partial_x\eta+F_\eta)$
+  \EndFor
+  \State $u_k\gets\ub+u'_k$, \quad $\zeta_m\gets\zeta^{\mathrm{bc}}_m+\tfrac{D_m}{H}\eta$, \quad $Y_i\gets(u,\zeta)$
+\EndFor
+\State $y^{n+1}\gets Y_{s+1}$
+\end{algorithmic}
+\end{algorithm}
+
+Steps 7--13 are exactly the solution of \eqref{eq:mis2}: since $g$ only moves
+$(\ub,\eta)$ and $\zeta^{\mathrm{bt}}$, the 3D part of the fast ODE has constant right-hand side and is
+integrated in one step. Classical split-explicit ocean codes need time-averaging filters and a transport
+reconciliation step. MIS needs neither: stage values are taken directly from the end of the fast integration.
+
+\paragraph{Exact fast integration (reference).}
+Per Fourier mode, the fast system is $\frac{d}{d\tau}(\hat{\ub},\hat\eta)^T=A(\hat{\ub},\hat\eta)^T+\hat F$ with
+$A=sI+A_0$, where $A_0=\begin{pmatrix}0&-g\sigma_g\\-H\sigma_d&0\end{pmatrix}$, $s$ is the advection symbol,
+and $A_0^2=w^2I$ with $w^2=gH\sigma_g\sigma_d=-c_0^2\kappa^2$ ($\kappa=2\sin(k\dx/2)/\dx$). Then
+\[
+e^{\tau A}=C\,I+S\,A_0,\quad \int_0^\tau e^{\sigma A}d\sigma=C_1I+S_1A_0,
+\]
+\[
+C=\tfrac12(e^{(s+w)\tau}+e^{(s-w)\tau}),\ S=\tfrac{1}{2w}(e^{(s+w)\tau}-e^{(s-w)\tau}),\
+C_1,S_1 \text{ likewise with } e^{z}\to\tau\varphi_1(z),
+\]
+where $\varphi_1(z)=(e^z-1)/z$. This removes the substepping error, so the MIS error can be studied on its own.
+
+%=====================================================================
+\section{Linear stability: two-layer system}
+%=====================================================================
+A Fourier analysis of the two-layer case ($H_1=500$\,m, $H_2=3500$\,m, $g'=0.01$, $U=0.5$\,m/s, $\dx=10$\,km)
+gives the largest $|\lambda|$ of the amplification matrix over $k\dx\in(0,\pi]$:
+\begin{center}\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+$c_1\dt/\dx$ & 0.125 & 0.25 & 0.5 & 0.75 & 1.0\\
+\midrule
+MIS2, exact eigenmode split          & 1.000 & 1.000 & 1.000 & 1.037 & 1.41\\
+MIS2, \texttt{depthavg}, exact fast  & 1.000 & 1.003 & \textbf{1.040} & 1.136 & 1.57\\
+MIS2, \texttt{zstar}, FB substeps    & 1.000 & 1.000 & 1.000 & 1.037 & 1.41\\
+RK3-WS, \texttt{depthavg}, exact fast& 1.017 & 1.046 & 1.084 & 1.137 & 1.36\\
+RK3-WS, eigenmode split              & 1.003 & 1.003 & 1.002 & 1.003 & 1.003\\
+\bottomrule
+\end{tabular}
+\end{center}
+The naive split is unstable because $\partial_t\zeta=-H_2\partial_xu_2$ contains the barotropic
+divergence, which oscillates on the fast timescale but is frozen over $\dt$. Putting the barotropic interface
+motion into $g$ (\texttt{zstar}) recovers the behaviour of the exact eigenmode split.
+RK3-WS shows the known weak instability without divergence damping.
+
+%=====================================================================
+\section{20-layer runs over 60 days}
+%=====================================================================
+Setup: $L=1000$\,km, $\dx=5$\,km, $U=0.2$\,m/s. The initial condition is a 0.5\,m Gaussian bump in $\eta$ (width 50\,km) plus a 20\,m
+first-baroclinic bump in $\zeta$. Substeps satisfy $c_0\delta\tau/\dx=0.5$. The reference is the exact semi-discrete
+solution (eigendecomposition per Fourier mode); its energy decays to $0.990\,E_0$ through upwind dissipation.
+The error measure is the relative $L_2$ error of $\zeta^{\mathrm{bc}}$ at day 60.
+
+\begin{center}\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llllll}
+\toprule
+$\dt$ & split & fast & RK3-WS & MIS2 & MIS4a\\
+\midrule
+300 s & \texttt{depthavg}  & exact & blow-up & 3.9\% ($E$ 0.68) & 1.1\% ($E$ 0.70)\\
+300 s & \texttt{zstar\_adv} & exact & \textbf{0.08\%} ($E$ 0.99) & 1.6\% ($E$ 0.67) & \textbf{0.04\%} ($E$ 0.70)\\
+300 s & \texttt{zstar\_adv} & FB    & blow-up (day 40) & 1.6\% ($E$ 0.67) & 0.04\% ($E$ 0.70)\\
+450 s & \texttt{zstar\_adv} & exact & 0.37\% ($E$ 0.99) & 3.6\% ($E$ 0.64) & blow-up\\
+900 s & \texttt{zstar\_adv} & exact & 1.3\% ($E$ 0.98) & 12\% ($E$ 0.64) & blow-up\\
+1800 s& all & all & blow-up & blow-up & blow-up\\
+\bottomrule
+\end{tabular}
+\end{center}
+$\dt=1800$\,s corresponds to $c_1\dt/\dx\approx1$ and lies beyond the internal-wave limit of all schemes.
+With the naive split, every scheme blows up at $\dt\ge900$\,s.
+
+\paragraph{Convergence.} For a baroclinic-only initial condition, all schemes converge at their
+expected order. For a barotropic-only initial condition, the MIS2 error in $\eta$ does \emph{not} decrease as $\dt$
+decreases (0.17\,m $\to$ 0.31\,m for $\dt=1800\to225$\,s over one day). The cause is the property analysed next.
+
+%=====================================================================
+\section{Why MIS loses energy}
+%=====================================================================
+\subsection{MIS is not exact for the purely fast problem}
+Take $f\equiv0$ and $g(y)=\lambda y$ with $\lambda=i\omega$, and set $z_i=\lambda d_i\dt$. Equations \eqref{eq:mis1}--\eqref{eq:mis3}
+reduce to the recursion
+\begin{equation}
+Y_i=e^{z_i}\Big[1+\sum_{j<i}\alpha_{ij}(Y_j-1)\Big]+\varphi_1(z_i)\sum_{j<i}\gamma_{ij}(Y_j-1),\qquad
+R(i\omega\dt)=Y_{s+1}. \label{eq:R}
+\end{equation}
+For $\alpha=\gamma=0$ (RK3-WS), the stage integrations are chained, so $R=e^{\lambda\dt}$ and $|R|=1$ for every $\omega\dt$.
+For $\alpha\neq0$ or $\gamma\neq0$, two mechanisms make $R\neq e^{\lambda\dt}$:
+\begin{enumerate}
+\item \textbf{Phase averaging through $\alpha$.} The initial value of stage $i$ is a combination of
+earlier stage values: $(1-\sum_j\alpha_{ij})\cdot1+\sum_j\alpha_{ij}Y_j$. For the fast mode each $Y_j$ is a
+number of modulus about 1, with a phase that depends on $c_j\omega\dt$. If $\alpha_{ij}\ge0$ and
+$\sum_j\alpha_{ij}\le1$, this is a \emph{convex combination of points on the unit circle}. Its modulus
+is $\le1$, and strictly smaller as soon as the phases differ, i.e.\ when $\omega\dt=O(1)$.
+\item \textbf{Frozen fast increments through $\gamma$.} The term $\gamma_{ij}(Y_j-y^n)/\dt$ puts
+a fast increment into the forcing as a constant. For $|z_i|\gg1$, $\varphi_1(z_i)\sim1/z_i\to0$ and the term
+fades. For $|z_i|=O(1)$ it adds an error of modulus $O(|\gamma|)$ whose sign depends on phase.
+\end{enumerate}
+For a well-resolved fast mode ($\omega\dt\ll1$) both errors are of high order, and the order
+conditions of the method hold. In the regime typical for the ocean barotropic mode, $\omega\dt=O(1)$--$O(10^2)$,
+they are $O(1)$:
+
+\begin{center}\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccccccc}
+\toprule
+$\omega\dt$ & 1 & 2 & 5 & 10 & 20 & 30 & 50 & 70\\
+\midrule
+RK3-WS & 1.000 & 1.000 & 1.000 & 1.000 & 1.000 & 1.000 & 1.000 & 1.000\\
+MIS2   & 0.998 & 0.977 & 0.516 & 0.781 & 0.416 & 0.607 & 0.546 & 0.352\\
+MIS4a  & 0.999 & 0.990 & 0.750 & 0.446 & 0.245 & \textbf{1.072} & 0.646 & 0.554\\
+\bottomrule
+\end{tabular}
+\end{center}
+These are values of $|R(i\omega\dt)|$ from \eqref{eq:R}. For MIS2 we have $\alpha\ge0$ and row sums of $\alpha$ equal to $0.54$ and $0.98$, so mechanism 1 is a convex
+average. Its $|R|\le1$ everywhere, so it is \emph{dissipative but stable}. MIS4a has negative $\alpha$ entries
+($\alpha_{43}=-0.76$, $\alpha_{52}=-0.04$), so the stage combination is no longer convex. As a result
+$\max|R|=1.36$, and $|R|>1$ first at $\omega\dt\approx28.8$. For the ocean barotropic mode,
+$\omega_{\max}\dt=2c_0\dt/\dx$ is 24 at $\dt=300$\,s and 71 at $\dt=900$\,s. MIS4a is therefore stable only
+for $\dt\lesssim360$\,s, as the runs show.
+
+\subsection{Energy budget}
+In the linear model the energy
+$E=\tfrac12\sum_k H_k\|u_k\|^2+\tfrac12 g\|\eta\|^2+\tfrac12\sum_m g'_m\|\zeta_m\|^2$
+is conserved apart from upwind dissipation. In the exact solution, $E(60\,\mathrm d)/E_0=0.990$.
+The barotropic part carries 41\% of $E_0$ in our initial condition. Each barotropic Fourier mode $k$
+is multiplied by about $|R(i\omega_k\dt)|^2$ per step, with $\omega_k=c_0\kappa_k$. Weighting by the initial
+barotropic spectrum gives:
+\begin{center}\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+ & $\dt$ & mean $|R|^2$/step & bt.\ $E$ left, 2\,h & bt.\ $E$ left, 1 d & model $E/E_0$, 1 d\\
+\midrule
+MIS2  & 300 s & 0.983 & 0.80 & 0.49 & 0.82\\
+MIS4a & 300 s & 0.992 & 0.88 & 0.60 & 0.86\\
+MIS2  & 900 s & 0.703 & 0.41 & 0.17 & 0.71\\
+RK3-WS& any   & 1.000 & 1.00 & 1.00 & 1.00\\
+\bottomrule
+\end{tabular}
+\end{center}
+The predicted loss is $0.41\times(1-0.49)\approx0.21$ of $E_0$ for MIS2 at 300\,s, compared with $0.18$ observed after one day.
+At 900\,s it is $0.41\times0.83\approx0.34$, compared with $0.29$ observed. The time series confirms this: MIS2 drops to
+$0.82\,E_0$ within the first day and then decays slowly to $0.67\,E_0$ at day 60. At that point almost all barotropic energy is gone,
+and the remaining slow loss comes from MIS2's own baroclinic damping plus upwinding.
+
+\textbf{So the energy loss of MIS is a filtering of the barotropic mode, not a baroclinic error.}
+The baroclinic error of MIS4a (0.04\%) is in fact the smallest of all schemes.
+In effect, MIS with $\alpha,\gamma\neq0$ acts like the barotropic time-averaging filters of
+classical split-explicit ocean models (e.g.\ Shchepetkin \& McWilliams 2005), but without a
+controlled response function. Whether this is acceptable depends on the application:
+\begin{itemize}
+\item In the atmosphere, acoustic modes carry no meteorological signal and $\omega\dt\lesssim10$, so the damping is harmless and even
+welcome.
+\item In the ocean, the barotropic mode carries real signal (tides, Kelvin waves, storm surges) and its energy should be kept.
+\end{itemize}
+
+%=====================================================================
+\section{Nonlinear layered model}
+%=====================================================================
+\subsection{Model and splitting}
+We use a nonlinear isopycnal model with $N=10$ layers, periodic in $x$, with a 100\,m Gaussian seamount (width 50\,km)
+and background flow $U=0.1$\,m/s. Layer thicknesses $h_k$ live at cell centres and $u_k$ at faces:
+\begin{align}
+\partial_t h_k &= -\partial_x(\bar h_k u_k), &
+\partial_t u_k &= -\partial_x\big(K_k+M_k\big)+\nu\,\partial_{xx}u_k,\\
+K_k&=\tfrac12\overline{u_k^2}, & M_k&=g\eta+\sum_{m<k}g'_m e_m,\quad \eta=\sum_k h_k+z_b .
+\end{align}
+The overbars are two-point averages. With $\nu=0$ this Sadourny-type discretisation conserves energy (the RK4 drift is $2\times10^{-7}$ per day).
+The fast/slow split is the nonlinear version of \texttt{zstar}:
+\begin{equation}
+g:\quad \partial_t u_k=-g\,\partial_x\eta,\qquad
+\partial_t h_k=-\partial_x\big(\bar h_k\,\ub\big),\qquad
+\ub=\frac{\sum_k\bar h_ku_k}{\sum_k\bar h_k},
+\end{equation}
+and $f=F-g$, so the slow thickness tendency is $-\partial_x\big(\bar h_k(u_k-\ub)\big)$.
+Each layer receives its share $\bar h_k/\bar D$ of the total transport $\bar D\ub$. Advection of $\eta$ by the
+mean flow is therefore automatically part of the fast system. Since both parts are in flux form,
+\emph{the volume of each layer is conserved exactly} by MIS, with no reconciliation step (measured drift
+$\approx10^{-15}$). The fast system is integrated with forward--backward substeps ($c_0\delta\tau/\dx=0.5$).
+
+The initial condition is uniform $U$, plus a 0.5\,m $\eta$ bump and a 20\,m first-baroclinic interface bump.
+The reference is RK4 with $\dt=15$\,s over 30 days. We report energy relative to the reference, normalised by the
+initial perturbation energy $E'_0$ (the energy above the state with uniform flow and flat interfaces), and the relative
+$L_2$ error of the interface elevations.
+
+\subsection{Results (30 days)}
+\begin{center}\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llccc}
+\toprule
+$\dt$ ($c_1\dt/\dx$) & & RK3-WS & MIS2 & MIS4a\\
+\midrule
+300 s (0.17) & $(E-E_{\mathrm{ref}})/E'_0$ & $-0.065$ & $-0.285$ & $-0.264$\\
+             & interface error & \textbf{0.73\%} & 2.4\% & 1.2\%\\
+600 s (0.35) & $(E-E_{\mathrm{ref}})/E'_0$ & $-0.032$ & $-0.334$ & blow-up (day 3)\\
+             & interface error & 1.1\% & 6.4\% & --\\
+900 s (0.52) & $(E-E_{\mathrm{ref}})/E'_0$ & $+0.003$ & blow-up (day 9) & blow-up (day 3)\\
+             & interface error & 1.8\% & -- & --\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Energy.} As in the linear case, MIS2 and MIS4a lose most of their energy deficit on the first day
+($-0.18\,E'_0$ and $-0.14\,E'_0$ at $\dt=300$\,s). This is the damping of the barotropic mode analysed in
+Section~6. RK3-WS stays within a few percent of the reference.
+
+\paragraph{A second MIS2 instability.} MIS2 is stable in the linear runs at $\dt=900$\,s but blows up here.
+The reason is the slow scheme itself. With $g=0$, the amplification factor on the imaginary axis is
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+$y=\omega_{\mathrm{slow}}\dt$ & 0.3 & 0.5 & 0.7 & 1.0\\
+\midrule
+RK3-WS $|R(iy)|-1$ & $-3.3\times10^{-4}$ & $-2.4\times10^{-3}$ & $-8.4\times10^{-3}$ & $-2.8\times10^{-2}$\\
+MIS2 $|R(iy)|-1$   & $+2.7\times10^{-4}$ & $+2.2\times10^{-3}$ & $+8.5\times10^{-3}$ & $+3.7\times10^{-2}$\\
+MIS4a $|R(iy)|-1$  & $-1.9\times10^{-4}$ & $-1.4\times10^{-3}$ & $-5.2\times10^{-3}$ & $-1.9\times10^{-2}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+So MIS2 is \emph{weakly anti-dissipative} for non-dissipative slow operators. In the linear runs the third-order
+upwind advection hid this. With centred, energy-conserving advection and grid-scale internal waves
+($y\approx2c_1\dt/\dx\approx1.05$ at $\dt=900$\,s), the amplification of $+4.5\%$ per step wins over the viscosity.
+RK3-WS and MIS4a are slightly dissipative there.
+
+\paragraph{Barotropic momentum advection in the fast loop.} Moving $-\partial_xK(\ub)$ into $g$
+(\texttt{zstar\_adv}) is \emph{unstable} with forward--backward substeps and centred advection:
+forward Euler on a centred advection operator amplifies on every substep. RK3-WS then reached
+$E-E_{\mathrm{ref}}=+30E'_0$ at 300\,s and $+10^4E'_0$ at 900\,s. In the nonlinear model the split above, where
+$\eta$-advection enters through the transport and momentum advection stays slow, is sufficient. If momentum advection of $\ub$
+is to be made fast, it needs a stable substep scheme (upwinding or a predictor--corrector).
+
+\paragraph{Need for damping.} In this mildly nonlinear setting (Froude number $\ll1$, no rotation),
+RK3-WS needed neither divergence damping nor a barotropic filter at any $\dt$. Its slight imaginary-axis
+dissipation was enough. The aliasing argument for barotropic filtering in strongly nonlinear models
+(tides over steep topography, wetting and drying, vanishing layers) is not tested by this case.
+
+%=====================================================================
+\section{Why MIS is unstable, and how to treat the barotropic part}
+%=====================================================================
+\subsection{Verification}
+With an accurate fast integrator (RK4 substeps) and small $\dt$, the nonlinear MIS code reaches the design
+orders against the RK4 reference (2\,h, $\max|h-h_{\mathrm{ref}}|$):
+\begin{center}\small
+\begin{tabular}{lccccc}
+\toprule
+$\dt$ & 60\,s & 30\,s & 15\,s & 7.5\,s & observed order\\
+\midrule
+MIS2  & $1.0\times10^{-3}$ & $2.6\times10^{-4}$ & $6.7\times10^{-5}$ & $1.7\times10^{-5}$ & 2.00\\
+MIS4a & $7.2\times10^{-5}$ & $9.2\times10^{-6}$ & $1.2\times10^{-6}$ & $1.4\times10^{-7}$ & 3.00\\
+\bottomrule
+\end{tabular}
+\end{center}
+At $\dt\ge120$\,s the observed order is lower, because $\omega_{\mathrm{bt}}\dt$ is no longer small.
+The implementation is therefore correct, and the instabilities are properties of the schemes in the
+regime $\omega_{\mathrm{bt}}\dt\gg1$.
+
+\subsection{Three instability mechanisms}
+\begin{enumerate}
+\item \textbf{Fast-only (MIS4a).} With $f=0$, recursion \eqref{eq:R} gives $|R|>1$ for $\omega\dt>28.8$.
+The growing mode in the nonlinear run at $\dt=600$\,s is \emph{barotropic} with $\lambda=22.7$\,km,
+i.e.\ $\omega\dt=30.3$, inside the predicted band.
+\item \textbf{Slow-only (MIS2).} With $g=0$, MIS reduces to an explicit RK method with effective
+Butcher matrix $A_i=\sum_{j}(\alpha_{ij}+\gamma_{ij})A_j+\beta_i$. For MIS2,
+$R(z)=1+z+\tfrac12z^2+a_3z^3$ with $a_3=0.0915$, and
+\[
+|R(iy)|^2=1+\big(\tfrac14-2a_3\big)y^4+a_3^2y^6 ,
+\]
+which exceeds 1 for every $y\neq0$ because $a_3<1/8$. RK3 has $a_3=1/6$ and is dissipative. The growing mode in the
+nonlinear run at $\dt=900$\,s is \emph{baroclinic, $2\dx$}, on the fourth interface.
+\item \textbf{Fast--slow coupling.} If slow terms act on fast fields (barotropic advection left in $f$,
+$O(g'/g)$ pressure coupling), then schemes that integrate the fast mode exactly, such as RK3-WS and the chained schemes below,
+have weak growth of $10^{-4}$ to $10^{-2}$ per step. In the two-layer analysis, moving the
+barotropic advection into $g$ makes RK3-WS exactly stable up to $c_1\dt/\dx=1$.
+\end{enumerate}
+
+\subsection{$\eta$ and $\ub$ in the MIS differences}
+In MIS the differences $Y_j-y^n$ contain the full state, and so the \emph{fast} increments of $\eta$
+(through $\sum_kh_k$) and of $\ub$ (a depth-independent increment of all $u_k$). They enter in two places:
+the stage start values through $\alpha$, where phases are mixed (damping, or growth when some $\alpha<0$), and
+the frozen forcing through $\gamma/\dt$, where a fast increment is frozen. We tested two alternatives.
+
+\paragraph{(a) Chained barotropic integration.} Every fast integration starts at $y^n$ and runs over
+$c_i\dt$, with forcing $c_i^{-1}\sum_jA_{ij}f(Y_j)$. This is exactly an MIS scheme with $\alpha=\gamma=0$ and
+$\beta=A$ (Knoth--Wolke form). It is exact for $f=0$, but its coupled order drops to 2, and it develops the
+weak coupling instability: growth of $1.005$--$1.009$ per step in the two-layer analysis, and blow-up after 20--40 days
+in the linear and nonlinear runs. RK3-WS is the exception, because each of its stages uses only the
+latest slow tendency, with a positive weight. The chained MIS forcings combine several tendencies with negative weights.
+\emph{The damping of the original MIS is therefore what hides the coupling instability.}
+
+\paragraph{(b) Window-averaged stage values (``averaged barotropic momentum'').} As in split-explicit
+ocean models, the stage value is a time average of the fast trajectory. To keep the stage time
+correct, the average is symmetric about the stage end: the fast system is integrated to $(1+w)d_i\dt$, and
+\[
+Y_i=\sum_k a_k\,Z_i(\tau_k),\qquad \sum_ka_k=1,\quad \sum_ka_k(\tau_k-d_i\dt)=0,\quad \sum_ka_k(\tau_k-d_i\dt)^2=0 .
+\]
+The weights are $a=\tfrac43\,\mathrm{Hann}_{w/2}-\tfrac13\,\mathrm{Hann}_{w}$, renormalised discretely.
+Slow components, which vary linearly in $\tau$, are returned exactly. A fast mode keeps its phase and is multiplied by
+a real factor $\hat H(\omega)\le1$ with $1-\hat H=O((\omega w d_i\dt)^4)$. Because the weights sum to one and each
+state is in flux form, layer volumes are still conserved. A second-order (plain Hann) window reduces MIS to order 1. The fourth-order window keeps the orders:
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+($w=0.5$) & fast-only $\max|R|$ & $\max_{\omega\dt\ge10}|R|$ & coupled order\\
+\midrule
+RK3-WS-F (all stages filtered)          & 1.000 & 0.83 & 2\\
+MIS4a-F (final stage unfiltered)        & 1.000 & 0.81 & 3\\
+MIS4a (no filter)                       & 1.356 & 1.36 & 3\\
+\bottomrule
+\end{tabular}
+\end{center}
+Two-layer analysis, largest $|\lambda|$ for $c_1\dt/\dx=0.125,\dots,1.0$, \texttt{zstar} split:
+\begin{center}\small
+\begin{tabular}{lccccc}
+\toprule
+ & 0.125 & 0.25 & 0.5 & 0.75 & 1.0\\
+\midrule
+RK3-WS    & 1.0028 & 1.0032 & 1.0021 & 1.0031 & 1.0058\\
+RK3-WS-F  & 1.0000 & 1.0000 & 1.0000 & 1.0000 & 1.0000\\
+MIS4a     & 1.0000 & 1.0877 & 1.3600 & 1.5636 & 1.5503\\
+MIS4a-F   & 1.0000 & 1.0000 & 1.0000 & 1.0000 & 1.0000\\
+MIS2-F    & 1.0000 & 1.0000 & 1.0000 & 1.0367 & 1.4091\\
+\bottomrule
+\end{tabular}
+\end{center}
+Nonlinear model, 30 days, interface error / $(E-E_{\mathrm{ref}})/E'_0$:
+\begin{center}\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccc}
+\toprule
+ & 300\,s & 600\,s & 900\,s & 1200\,s\\
+\midrule
+RK3-WS    & 0.73\% / $-0.07$ & 1.1\% / $-0.03$ & 1.8\% / $+0.00$ & --\\
+RK3-WS-F  & 0.73\% / $-0.15$ & 1.2\% / $-0.23$ & 1.8\% / $-0.27$ & 3.0\% / $-0.30$\\
+MIS4a     & 1.2\% / $-0.26$ & blow-up & blow-up & blow-up\\
+MIS4a-F   & 1.2\% / $-0.26$ & 1.4\% / $-0.32$ & 1.7\% / $-0.34$ & 2.3\% / $-0.34$\\
+MIS2-F    & 2.3\% / $-0.31$ & 6.4\% / $-0.33$ & blow-up & blow-up\\
+\bottomrule
+\end{tabular}
+\end{center}
+The window filter removes the fast-only instability of MIS4a, which then runs stably up to $\dt=1200$\,s
+($c_1\dt/\dx=0.7$). It cannot cure the slow-scheme instability of MIS2, which has nothing to do with
+the fast mode. The energy loss of MIS4a-F is still about 30\%, because its $\alpha$-mixing damps the barotropic mode
+independently of the filter.
+
+\subsection{Comparison with Silvestri et al.\ (arXiv:2611.35266)}
+Silvestri et al.\ use low-storage Wicker--Skamarock RK3 (each stage restarts from $y^n$, sub-intervals
+$\dt/3,\dt/2,\dt$). In each stage the barotropic subcycle also restarts from $(\eta^n,U^n)$. The stage values of
+$\eta$ and $U$ are Shchepetkin--McWilliams (SM05) averages, with a shape that is centred on the stage end and extends
+beyond it. A second set of weights gives the averaged transport $U^\dagger$, which advects tracers and
+$w^\dagger$. Their modal analysis shows that using $w^\dagger$ (rather than the instantaneous $w$) is required for
+baroclinic stability. In our notation this is RK3-WS (chained, $\alpha=\gamma=0$) with filtered stages.
+Our layered model achieves the equivalent of $U^\dagger$ automatically: thicknesses are advanced inside the fast
+loop in flux form, so each stage uses the time-integrated transport.
+
+Evaluated in our framework (window scaled to the stage length; M2 loss per day at $\dt=600$\,s):
+\begin{center}\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccc}
+\toprule
+ & $|R|(\omega\dt{=}2)$ & $\max_{\omega\dt\ge10}|R|$ & order & M2 loss/day\\
+\midrule
+RK3-WS + SM05             & 0.906 & 0.13 & 1 & $2.4\times10^{-2}$\\
+RK3-WS + 4th-order window & 1.000 & 0.83 & 2 & $8.7\times10^{-7}$\\
+MIS4a-F                   & 0.990 & 0.81 & 3 & $5.0\times10^{-6}$\\
+MIS2 (no filter)          & 0.977 & 0.98 & 2 & $1.2\times10^{-5}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+The SM05 shape has a non-zero second central moment (0.048 in stage-length units). It therefore damps resolved
+barotropic motion at $O((\omega\dt)^2)$ per step, and the barotropic mode is only first-order accurate. This
+does not affect the baroclinic order they report. The fourth-order window gives a similar
+cut-off for $\omega\dt\gtrsim10$ but leaves tides essentially untouched. The size of the SM05 tidal damping depends on the
+window length relative to $\dt$, which we have only approximated. Both studies agree that MIS-type stage mixing
+($\alpha,\gamma\neq0$) is not needed: a WS-type RK3 with an averaged barotropic state is stable and conservative.
+
+\subsection{Breeze.jl tableaux: ConvexMIS52, ConvexMIS52r20, SSPMIS43}
+We take the coefficients from \texttt{mis\_tableaus.pdf} (Breeze.jl, branch \texttt{glw/mis-tableau-search}). They reproduce
+the stage times listed there and the atmospheric stability points ($\rho=1$ at $C_{\mathrm{sound}}=24$, $C_{\mathrm{adv}}=4$ for ConvexMIS52;
+SSPMIS43 unstable at $C_{\mathrm{sound}}=8$, $C_{\mathrm{adv}}=0.5$). The five-stage schemes have convex stage start states
+($\alpha\ge0$, row sums $\le1$) and $\beta\ge0$. By the argument of Section~6 they are therefore dissipative for the fast mode:
+\begin{center}\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+ & fast $\max|R|$ & $|R|$, $\omega\dt=1,5,20$ & slow $|R(iy)|-1$, $y=0.5,1$ & order & $\Sigma d$\\
+\midrule
+ConvexMIS52    & 1.000 & 0.998, 0.49, 0.73 & $-1.1\times10^{-4}$, $-1.1\times10^{-3}$ & 2 & 1.83\\
+ConvexMIS52r20 & 1.000 & 0.998, 0.56, 0.64 & $+2.6\times10^{-5}$, $+2.2\times10^{-4}$ & 2 & 1.67\\
+SSPMIS43       & 1.000 & 0.999, 0.91, 0.62 & $-1.1\times10^{-3}$, $-1.6\times10^{-2}$ & 2 & 1.14\\
+\bottomrule
+\end{tabular}
+\end{center}
+In the two-layer analysis, ConvexMIS52 and ConvexMIS52r20 have $\max|\lambda|=1.0000$ for all
+$c_1\dt/\dx\le1.25$, with both splittings and with exact or forward--backward fast integration. SSPMIS43 reaches $1.0066$ at 1.25.
+They are the only schemes tested that show no instability in this range.
+
+20-layer linear model, 60 days, \texttt{zstar\_adv}, exact fast part (forward--backward gives the same numbers):
+relative baroclinic error / $E(60\,\mathrm d)/E_0$ (exact: 0.990).
+\begin{center}\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccc}
+\toprule
+$\dt$ ($c_1\dt/\dx$) & 300\,s (0.17) & 900\,s (0.52) & 1800\,s (1.04) & 2400\,s (1.39)\\
+\midrule
+RK3-WS         & 0.08\% / 0.99 & 1.4\% / 0.98 & blow-up & blow-up\\
+MIS2           & 1.6\% / 0.67 & 12\% / 0.64 & blow-up & blow-up\\
+ConvexMIS52    & 0.20\% / 0.66 & 1.7\% / 0.64 & 6.5\% / 0.64 & 9.6\% / 0.64\\
+ConvexMIS52r20 & 0.24\% / 0.67 & 2.2\% / 0.64 & 8.0\% / 0.64 & 12\% / 0.64\\
+SSPMIS43       & \textbf{0.03\%} / 0.70 & \textbf{0.9\%} / 0.64 & \textbf{2.9\%} / 0.63 & blow-up\\
+\bottomrule
+\end{tabular}
+\end{center}
+With the naive \texttt{depthavg} split at 900\,s, RK3-WS and MIS2 blow up, while ConvexMIS52, ConvexMIS52r20 and SSPMIS43 remain
+bounded, with baroclinic errors of 60\%, 6\% and 42\%.
+The convex schemes thus buy robustness, stable to $c_1\dt/\dx\approx1.4$, at the price of strong barotropic damping
+(36\% energy loss, as for MIS2). SSPMIS43 is the most accurate MIS scheme up to $c_1\dt/\dx\approx1$.
+RK3-WS remains the most accurate and energy-conserving where it is stable, but its stability range is the narrowest.
+
+\subsection{RK3 with divergence damping by $\eta$ extrapolation (MPAS/WRF style)}
+In the forward--backward fast loop, the pressure gradient uses
+$\eta^*=\eta^m+\beta_d(\eta^m-\eta^{m-1})$, with $\eta^{-1}=\eta^0$ at the start of each stage.
+Since $\eta^m-\eta^{m-1}=-\delta\tau H\partial_x\ub^m$, this adds divergence damping $\nu_d\partial_x(\partial_x\ub)$ with
+$\nu_d=\beta_d gH\delta\tau=\tfrac12\beta_dc_0\dx$ for $c_0\delta\tau/\dx=\tfrac12$. The damping is purely spatial and independent of $\dt$.
+For $\beta_d=0.05$ ($\nu_d\approx2.5\times10^4$\,m$^2$/s), the barotropic energy remaining after one day is 0.997 at
+$\lambda=5000$\,km, 0.92 at 1000\,km and 0.13 at 200\,km; shorter waves are removed.
+
+\begin{itemize}
+\item Two-layer analysis: $\beta_d\ge0.05$ removes the weak RK3 instability ($\max|\lambda|=1.0000$ for
+$c_1\dt/\dx\le1$, both splittings, forward--backward). It also stabilises forward--backward stepping of barotropic advection in the fast loop.
+\item 20-layer linear model (\texttt{zstar\_adv}, forward--backward, 60 days):
+RK3-WS without damping blows up after 39--46 days at $\dt\ge900$\,s. With $\beta_d=0.05$ it stays stable, with baroclinic errors of
+1.4\% (900\,s), 2.6\% (1200\,s) and 3.7\% (1440\,s). SSPMIS43 gives 0.9\% (900\,s) and 1.2\% (1200\,s).
+\item Nonlinear model (30 days): $\beta_d=0.05$ extends RK3-WS from 1200\,s to 1440\,s (interface error 4.6\%),
+but not to 1800\,s, which is beyond the RK3 internal-wave limit $c_1\dt/\dx\le\sqrt3/2$. SSPMIS43 runs at 1800\,s (3.9\%).
+\item Energy: the damping removes the short barotropic waves of the initial condition within a day ($E$ drops by
+16\% at $\beta_d=0.05$). Afterwards the loss equals that of MIS ($E/E_0\approx0.63$ after 60 days).
+\end{itemize}
+Divergence damping is therefore an effective and cheap stabiliser for RK3. Its damping acts on scale
+($k^2$) rather than on $\omega\dt$, so it affects 1000-km barotropic waves more than the fourth-order window does.
+
+\subsection{Recommendations}
+\begin{itemize}
+\item Keep $\eta$ and $\ub$ in the MIS differences only if the scheme damps the fast mode in a controlled way.
+Otherwise replace the barotropic stage values by a fourth-order symmetric window average (MIS4a-F), which
+plays the role of the averaged barotropic momentum of split-explicit ocean codes without degrading the
+order.
+\item Put as much of the barotropic dynamics into $g$ as the fast integrator can handle stably
+(transport divergence, interface stretching, and ideally barotropic advection with a stable substep
+scheme). This removes the fast--slow coupling growth.
+\item Do not use MIS2 with non-dissipative slow operators ($a_3<1/8$).
+\end{itemize}
+
+%=====================================================================
+\section{Conclusions}
+%=====================================================================
+\begin{enumerate}
+\item The ocean analogue of the advection--acoustic test is the linear layered shallow-water system,
+analysed with a depth-average/deviation split rather than an exact term split.
+\item The fast system must contain the full barotropic dynamics: $(\ub,\eta)$, their advection, and the
+barotropic stretching of interfaces. Otherwise slow terms act on fast oscillations and every scheme becomes
+unstable.
+\item RK3-WS ($\alpha=\gamma=0$) is exact for the fast mode and conserves energy, but is weakly unstable with
+forward--backward substeps unless it gets divergence damping or a barotropic filter.
+\item MIS2 is stable but damps the barotropic mode ($|R|\approx0.4$--$0.8$ for $\omega\dt\gtrsim5$). This explains the
+30--35\% energy loss.
+\item MIS4a gives the most accurate baroclinic solution but becomes unstable for $\omega\dt>28.8$. This limits
+$\dt\lesssim 14\,\dx/c_0$, far below the baroclinic limit.
+\item In the nonlinear layered model, a flux-form z* split conserves each layer's volume exactly.
+MIS2 is additionally unstable at $\dt=900$\,s because its slow scheme amplifies weakly on the imaginary axis.
+RK3-WS is the most robust and accurate of the three in this test.
+\item The MIS instabilities have three distinct sources: fast-only (MIS4a, $\omega\dt>28.8$),
+slow-only (MIS2, $a_3<1/8$), and fast--slow coupling (hidden by MIS damping, exposed by chained schemes).
+A fourth-order symmetric window average of the stage values (MIS4a-F) removes the first while keeping
+order 3 and exact layer-volume conservation.
+\item For ocean use, an MIS design target would be $|R(i\omega\dt)|\le1$ for all $\omega\dt$, with a controlled
+(or zero) damping of the barotropic mode. One option is $\alpha$ with non-negative rows summing to at most 1, which
+makes the stage combination convex.
+\end{enumerate}
+
+\paragraph{Reproducibility.} The scripts \texttt{mis\_ocean\_stability.jl} (two-layer Fourier analysis) and
+\texttt{mis\_nlayer.jl} (20-layer runs) and \texttt{mis\_nonlinear.jl} (nonlinear layered model) implement everything above. The numbers in this note were produced with
+a line-by-line NumPy port of the same algorithms. That port was verified against the exact solution (RK4 agreement
+$4\times10^{-9}$\,m over one hour) and against the scalar MIS order conditions.
+MIS coefficients are from Knoth \& Wensch (2014), as tabulated in \texttt{ClimaTimeSteppers.jl}.
+
+\begin{thebibliography}{9}
+\bibitem{wkg} J.~Wensch, O.~Knoth, A.~Galant, Multirate infinitesimal step methods for atmospheric flow
+simulation, \emph{BIT Numer.\ Math.} 49 (2009) 449--473.
+\bibitem{kw} O.~Knoth, J.~Wensch, Generalized split-explicit Runge--Kutta methods for the compressible Euler
+equations, \emph{Mon.\ Wea.\ Rev.} 142 (2014) 2067--2081.
+\bibitem{ws} L.~J.~Wicker, W.~C.~Skamarock, Time-splitting methods for elastic models using forward time
+schemes, \emph{Mon.\ Wea.\ Rev.} 130 (2002) 2088--2097.
+\bibitem{sm} A.~F.~Shchepetkin, J.~C.~McWilliams, The regional oceanic modeling system (ROMS),
+\emph{Ocean Modelling} 9 (2005) 347--404.
+\bibitem{hb} R.~L.~Higdon, A.~F.~Bennett, Stability analysis of operator splitting for large-scale ocean
+modeling, \emph{J.\ Comput.\ Phys.} 123 (1996) 311--329.
+\bibitem{dem} J.~Demange, L.~Debreu, P.~Marchesiello, F.~Lemari\'e, E.~Blayo, C.~Eldred, Stability analysis of
+split-explicit free surface ocean models, \emph{J.\ Comput.\ Phys.} 398 (2019) 108875.
+\end{thebibliography}
+\end{document}
