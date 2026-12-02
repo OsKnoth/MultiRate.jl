@@ -76,8 +76,17 @@ function exchange!(::SerialDecomp, A, g::AbstractTileGrid, vars::Tuple = Tuple(1
     _k_perx!(be)(B, g.nxl, vars; ndrange = (HALO, g.nyh, nk, length(vars)))
     _k_pery!(be)(B, g.nyl, vars; ndrange = (g.nxh, HALO, nk, length(vars)))
     KA.synchronize(be)
+    _open_fill!(B, g, vars)
     return A
 end
+
+# Open lateral boundaries (CutGrid lateral = :open): the exchange stays periodic, afterwards the halo at the domain
+# edges is overwritten (zero gradient, or zero on the twin grid of the linear algebra: `_open_fill!`, cut.jl); the
+# tile-boundary faces at the domain edges are not merged (each tile computes its own edge faces).
+"""Whether the tile touches the open domain edges (west, east, south, north); periodic grids: none."""
+_open_edges(g::AbstractTileGrid) = (false, false, false, false)
+"""Halo of the variables `vars` of the 4D array A at the open domain edges of the tile (periodic grids: nothing)."""
+_open_fill!(A, g::AbstractTileGrid, vars) = A
 
 """
     h = start_halo!(dec, A, g, vars); finish_halo!(dec, h)
@@ -126,8 +135,9 @@ the value of the tile upwind of the face (by the sign of the mass flux Fx, Fy) o
 function merge_faces!(::SerialDecomp, Ax, Fx, Ay, Fy, g::AbstractTileGrid)
     be = KA.get_backend(Ax)
     nk = size(Ax, 3)
-    _k_mergex!(be)(Ax, Fx, g.nxl; ndrange = (g.nyh, nk, size(Ax, 4)))
-    _k_mergey!(be)(Ay, Fy, g.nyl; ndrange = (g.nxh, nk, size(Ay, 4)))
+    ow, oe, os, on = _open_edges(g)                   # one tile: open in x means both x edges (no merge there)
+    (ow || oe) || _k_mergex!(be)(Ax, Fx, g.nxl; ndrange = (g.nyh, nk, size(Ax, 4)))
+    (os || on) || _k_mergey!(be)(Ay, Fy, g.nyl; ndrange = (g.nxh, nk, size(Ay, 4)))
     KA.synchronize(be)
     return nothing
 end

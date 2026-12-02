@@ -113,9 +113,10 @@ end
 
 """
 The level set of the buildings: the solids, their tree, the cap `band`, the domain [0, Lx] × [0, Ly], the GIS origin
-(x0, y0, z0), the highest roof; `ground`: min(φ, z) (the ground z = 0 as solid below). Callable: φ(x, y, z).
+(x0, y0, z0), the highest point of roofs and terrain; `ground`: min(φ, z) (the ground z = 0 as solid below);
+`terrain`: `nothing` or a `LocalTerrain` (then min(φ, φ_terrain) in place of the flat ground). Callable: φ(x, y, z).
 """
-struct BuildingLevelSet
+struct BuildingLevelSet{T}
     solids::Vector{Solid}
     tree::BoxTree
     band::Float64
@@ -125,6 +126,7 @@ struct BuildingLevelSet
     ground::Bool
     roofs::Vector{Roof}
     rbins::Bins
+    terrain::T
 end
 function (φ::BuildingLevelSet)(x, y, z)
     v = φ.band
@@ -140,16 +142,25 @@ function (φ::BuildingLevelSet)(x, y, z)
         end
         node = T.parent[node]
     end
-    φ.ground && (v = min(v, z))
+    if φ.terrain !== nothing
+        v = min(v, terrain_phi(φ.terrain, x, y, z))
+    elseif φ.ground
+        v = min(v, z)
+    end
     return v
 end
-"""h(x, y): the height of the buildings (local coordinates; 0 outside)."""
-height_at(φ::BuildingLevelSet, x, y) = _height(φ.roofs, φ.rbins, x, y)
+"""h(x, y): the height of the buildings (local coordinates; 0 outside; with terrain the height of the roof, the
+terrain height outside the buildings)."""
+height_at(φ::BuildingLevelSet, x, y) =
+    φ.terrain === nothing ? _height(φ.roofs, φ.rbins, x, y) : max(_height(φ.roofs, φ.rbins, x, y; h0 = -Inf), φ.terrain(x, y))
+"""z_s(x, y): the terrain height (local coordinates; 0 without terrain)."""
+ground_at(φ::BuildingLevelSet, x, y) = φ.terrain === nothing ? 0.0 : φ.terrain(x, y)
 
 """Whether a solid may reach into the box [x0, x1] × [y0, y1] × [z0, z1] (bounding boxes; false: φ > 0 there except
 on the ground)."""
 function solid_near(φ::BuildingLevelSet, x0, x1, y0, y1, z0, z1)
     z0 > φ.hmax && return false
+    φ.terrain !== nothing && terrain_near(φ.terrain, x0, x1, y0, y1, z0) && return true
     T = φ.tree
     stack = [1]
     while !isempty(stack)
@@ -180,15 +191,31 @@ not lie more than `tol` below another one at an interior point (ground faces and
 one becomes the prism below it, decomposed into convex prisms (`convex_pieces`), holes removed. Tree leaves of about
 `leaf` metres. `band`: cap of φ (must exceed the diagonal of the sub-cells of `cut_geometry` or the auxiliary cells
 of `levelset`).
+
+Orography: `terrain` = a `Terrain` (DEM in GIS coordinates, `read_terrain`, `terrain_from_buildings`) or a function
+zs(x, y) of the local coordinates (local heights, not shifted by z0); the ground below z_s is a further solid (φ = min(φ,
+(z - z_s)/√(1 + |∇z_s|²)), in place of the flat ground), the buildings keep their absolute heights (their prisms reach
+below the terrain). With a `Terrain`, `z0 = :auto` is the lowest terrain point of the domain; `δterrain`: step of the terrain
+slope and of the sampling of its maxima. `polys` may be empty with a terrain.
 """
 function building_levelset(polys::Vector{BuildingPolygon}; origin = :auto, L = :auto, margin::Real = 20.0, z0 = :auto,
-                           band::Real = 4.0, ground::Bool = true, leaf::Real = 32.0, vtol::Real = 1e-3, tol::Real = 0.05)
-    isempty(polys) && error("building_levelset: no polygons")
+                           band::Real = 4.0, ground::Bool = true, leaf::Real = 32.0, vtol::Real = 1e-3, tol::Real = 0.05,
+                           terrain = nothing, δterrain::Real = 1.0)
+    isempty(polys) && terrain === nothing && error("building_levelset: no polygons")
+    isempty(polys) && (origin === :auto || L === :auto) && error("building_levelset: terrain only needs origin and L")
     allp = [p for P in polys for r in P.rings for p in r]
-    xmin, xmax = extrema(p[1] for p in allp); ymin, ymax = extrema(p[2] for p in allp)
+    if !isempty(allp)
+        xmin, xmax = extrema(p[1] for p in allp); ymin, ymax = extrema(p[2] for p in allp)
+    end
     x0, y0 = origin === :auto ? (xmin - margin, ymin - margin) : Float64.(origin)
     Lx, Ly = L === :auto ? (4 * ceil((xmax - xmin + 2margin) / 4), 4 * ceil((ymax - ymin + 2margin) / 4)) : Float64.(L)
-    zr = z0 === :auto ? minimum(p[3] for p in allp) : Float64(z0)
+    tz = terrain isa Terrain ? ((x, y) -> terrain(x + x0, y + y0)) : terrain
+    lt = tz === nothing ? nothing : LocalTerrain(tz, Lx, Ly; δ = δterrain)
+    zr = z0 !== :auto ? Float64(z0) : terrain isa Terrain ? lt.zmin : isempty(allp) ? 0.0 : minimum(p[3] for p in allp)
+    if terrain isa Terrain                         # the DEM relative to zr
+        zr0 = zr
+        lt = LocalTerrain((x, y) -> terrain(x + x0, y + y0) - zr0, Lx, Ly; δ = δterrain)
+    end
     loc(p) = (p[1] - x0, p[2] - y0, p[3] - zr)
     # top-surface candidates and the filter
     cand = Roof[]
@@ -243,5 +270,7 @@ function building_levelset(polys::Vector{BuildingPolygon}; origin = :auto, L = :
     end
     any(R -> R.bb[1] < 0 || R.bb[2] > Lx || R.bb[3] < 0 || R.bb[4] > Ly, roofs) &&
         @warn "building_levelset: buildings cross the domain boundary (periodic domain)"
-    return BuildingLevelSet(solids, T, Float64(band), Lx, Ly, (x0, y0, zr), hmax, ground, roofs, _bins(Lx, Ly, 16.0, [R.bb for R in roofs]))
+    lt !== nothing && (hmax = max(hmax, lt.zmax))
+    return BuildingLevelSet(solids, T, Float64(band), Lx, Ly, (x0, y0, zr), hmax, ground, roofs,
+                            _bins(Lx, Ly, 16.0, [R.bb for R in roofs]), lt)
 end

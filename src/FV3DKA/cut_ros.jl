@@ -39,7 +39,10 @@ function CutRos(m::CutKA, s::Int; restart::Int = 30, aprec::Symbol = :columns, �
     jgrav in (:implicit, :explicit) || error("jgrav: :implicit or :explicit")
     adprec in (:none, :gs, :jacobi) || error("adprec: :none, :gs or :jacobi")
     g = m.grid
-    ga = CutGrid(FV3D._allmasked(g.g3); px = g.px, py = g.py, cx = g.i0 ÷ g.nxl, cy = g.j0 ÷ g.nyl, backend = KA.get_backend(g))
+    # open lateral boundaries: the twin with closed boundary faces (prescribed normal momenta: zero increments) and a
+    # zero halo at the edges (the halo state is prescribed)
+    ga = CutGrid(FV3D._allmasked(g.g3); px = g.px, py = g.py, cx = g.i0 ÷ g.nxl, cy = g.j0 ÷ g.nyl, backend = KA.get_backend(g),
+                 lateral = g.open ? :open : :periodic, walls = true)
     # jgrav = :explicit: gravity only in N(Y), not in W (twin model with g = 0): the acoustic factor couples p (Θ) and
     # the momenta only, its Schur complement is scalar and exact (aprec = :mgp), ρ follows from its row
     gw = jgrav === :explicit ? Gas(R = m.gas.R, γ = m.gas.γ, p00 = m.gas.p00, g = 0.0) : m.gas

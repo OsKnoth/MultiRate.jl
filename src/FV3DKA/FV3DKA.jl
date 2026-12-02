@@ -34,7 +34,7 @@ import ..FV3D
 export KAGrid, SerialDecomp, MoistKA, ka_state, global_state, ka_rhs!, ka_mis_step!, ka_run!, ka_step_end!,
        ka_total, ka_project, ka_fields, ka_precipitation_rate, exchange!, mpi_decomp, HALO, VQR, CutGrid, CutKA,
        ka_frozen_data!, ka_vertical!, surface_stress, SurfaceMaterial, SolarForcing, ka_surface_init!, ka_surface_step!,
-       ka_radiation!, surface_fields, sun_vector
+       ka_radiation!, surface_fields, sun_vector, ka_set_nudging!
 
 include("grid.jl")
 include("decomp.jl")

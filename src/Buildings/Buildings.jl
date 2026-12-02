@@ -19,6 +19,10 @@ Cut-cell geometry of buildings from GIS data (CityGML LoD1 / LoD2) via the level
     and face fractions describe one closed piecewise planar surface. Exact wherever one plane is active in a
     tetrahedron; errors only in the tetrahedra at the edges of the buildings (second order in the sub-cell size).
 
+Orography (`terrain.jl`): `building_levelset(polys; terrain)` with a DEM (`read_terrain`: XYZ tiles or ESRI ASCII
+grid), the base heights of the buildings (`terrain_from_buildings`) or a function zs(x, y): the ground below z_s is a
+further solid of the same level set, so terrain and buildings form one cut-cell geometry (`ground_at(φ, x, y)`: z_s).
+
 Optional: `levelset(φ; δ, δz)` samples φ on a fine uniform auxiliary grid (a `LevelSet`, callable as well, saved and
 loaded as HDF5 by `save_levelset`, `load_levelset`); `cut_geometry` accepts it in place of φ. `fv3d_grid(cg)` makes
 the FV3D.Grid3D of a geometry (stretched levels included); `save_geometry` writes the fractions (extension MultiRateHDF5Ext,
@@ -31,11 +35,13 @@ using Base.Threads: @threads
 import ..FV3D
 
 export read_citygml, BuildingPolygon, building_levelset, BuildingLevelSet, convex_pieces, height_at, levelset, LevelSet,
-       stretched_levels, cut_geometry, CutGeometry, remove_small_cells!, fv3d_grid, save_levelset, load_levelset, save_geometry
+       stretched_levels, cut_geometry, CutGeometry, remove_small_cells!, fv3d_grid, save_levelset, load_levelset, save_geometry,
+       Terrain, read_terrain, terrain_from_buildings, LocalTerrain, ground_at, periodic_terrain, sample_terrain
 
 include("citygml.jl")
 include("polygon.jl")
 include("roofs.jl")
+include("terrain.jl")
 include("solid.jl")
 include("levelset.jl")
 include("fractions.jl")

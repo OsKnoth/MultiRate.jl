@@ -81,8 +81,9 @@ struct RayGrid
     N::Array{Float64,4}                     # (3, nx, ny, nz) plane normals of the cut cells
     ztop::Float64                           # top of the highest cell with solid parts
     ground::Bool
+    open::Bool                              # open lateral boundaries: beyond the edges the edge columns continue
 end
-function RayGrid(g3::FV3D.Grid3D, ground::Bool)
+function RayGrid(g3::FV3D.Grid3D, ground::Bool, open::Bool = false)
     nx, ny, nz = g3.nx, g3.ny, g3.nz
     N = zeros(3, nx, ny, nz)
     ktop = 0
@@ -90,14 +91,14 @@ function RayGrid(g3::FV3D.Grid3D, ground::Bool)
         v = g3.Vf[i, j, k]
         v < 1 && (ktop = max(ktop, k))
         (0 < v < 1) || continue
-        n = _face_normal(g3, i, j, k, ground)
+        n = _face_normal(g3, i, j, k, ground, open)
         N[:, i, j, k] .= n
     end
-    return RayGrid(g3, N, g3.zf[ktop+1], ground)
+    return RayGrid(g3, N, g3.zf[ktop+1], ground, open)
 end
-function _face_normal(g3, i, j, k, ground)
+function _face_normal(g3, i, j, k, ground, open = false)
     nx, ny, nz = g3.nx, g3.ny, g3.nz
-    ip, jp = mod1(i + 1, nx), mod1(j + 1, ny)
+    ip, jp = open ? (min(i + 1, nx), min(j + 1, ny)) : (mod1(i + 1, nx), mod1(j + 1, ny))
     dz = g3.dzc[k]
     az0 = k == 1 ? (ground ? 0.0 : 1.0) : g3.Az[i, j, k]
     az1 = k == nz ? 1.0 : g3.Az[i, j, k+1]
@@ -110,7 +111,8 @@ function _solid(R::RayGrid, x, y, z)
     g3 = R.g3
     z < 0 && return R.ground
     z >= R.ztop && return false
-    i = mod1(floor(Int, x / g3.dx) + 1, g3.nx); j = mod1(floor(Int, y / g3.dy) + 1, g3.ny)
+    i, j = floor(Int, x / g3.dx) + 1, floor(Int, y / g3.dy) + 1
+    i, j = R.open ? (clamp(i, 1, g3.nx), clamp(j, 1, g3.ny)) : (mod1(i, g3.nx), mod1(j, g3.ny))
     k = clamp(searchsortedlast(g3.zf, z), 1, g3.nz)
     v = g3.Vf[i, j, k]
     v == 0 && return true
@@ -145,19 +147,21 @@ end
 
 """
     cut_surface(g::CutGrid, drag; ground = GROUND_ASPHALT, wall = WALL_BRICK, roof = ROOF_TILE, forcing = SolarForcing(),
-                nrays = 64, Lmax = 1000.0)
+                nrays = 64, Lmax = 1000.0, zs = nothing)
 
 Surface data of the tile (`CutKA(…; drag, surface = (; ground, wall, roof, forcing, nrays))`; needs the drag geometry): facets = the wall cells of the drag (`cut_drag`), class by the
-normal (n₃ > 0.7: ground below 1 m, else roof; otherwise wall), C_h of ASAM, k₁, the sky view factors (nrays
+normal (n₃ > 0.7: ground below 1 m, else roof; otherwise wall; with the terrain height `zs(x, y)` (local
+coordinates, `Buildings.ground_at`): ground where the facet lies on the terrain (distance < max(1 m, Δz/2); n₃ > 0.7
+(also the mixed cells at the base of the walls) or, on steep slopes, the normal within 26° of the terrain normal), else roof (n₃ > 0.7) or wall), C_h of ASAM, k₁, the sky view factors (nrays
 cosine-weighted rays, ray length ≤ Lmax). The layers are set by `ka_surface_init!`.
 """
 function cut_surface(g::CutGrid, d; ground = GROUND_ASPHALT, wall = WALL_BRICK, roof = ROOF_TILE, forcing = SolarForcing(),
-                     nrays::Int = 64, Lmax::Real = 1000.0)
+                     nrays::Int = 64, Lmax::Real = 1000.0, zs = nothing)
     g3 = g.g3
     be = KA.get_backend(g)
     DG = Array(d.DG)
     mats = (ground, wall, roof)
-    R = RayGrid(g3, d.ground)
+    R = RayGrid(g3, d.ground, g.open)
     Pr, Prt = 0.7, 0.95
     P = 9.24 * ((Pr / Prt)^0.75 - 1) * (1 + 0.28 * exp(-0.007 * Pr / Prt))
     SF = zeros(g.nxh, g.nyh, g.nz + 1, NSF)
@@ -170,8 +174,17 @@ function cut_surface(g::CutGrid, d; ground = GROUND_ASPHALT, wall = WALL_BRICK, 
         Ch = 1 / (s^2 * Prt * (1 + P / s))
         i, j = mod1(g.i0 + I - HALO, g.nx), mod1(g.j0 + J - HALO, g.ny)
         v = g3.Vf[i, j, k]
-        zfac = g3.zc[k] + (0.5 - v) * _hn(g3, n, k) * n[3]
-        c = n[3] > 0.7 ? (zfac < 1.0 ? 1 : 3) : 2
+        c = if zs === nothing
+            zfac = g3.zc[k] + (0.5 - v) * _hn(g3, n, k) * n[3]
+            n[3] > 0.7 ? (zfac < 1.0 ? 1 : 3) : 2
+        else                                                      # terrain: ground where the facet lies on it
+            p, _ = _facet_point(g, R, DG, I, J, k, 0.0)
+            δ = 0.5
+            gx = (zs(p[1] + δ, p[2]) - zs(p[1] - δ, p[2])) / 2δ; gy = (zs(p[1], p[2] + δ) - zs(p[1], p[2] - δ)) / 2δ
+            nt = (-gx, -gy, 1.0) ./ sqrt(1 + gx^2 + gy^2)
+            on = abs(p[3] - zs(p[1], p[2])) < max(1.0, 0.5 * g3.dzc[k]) && (n[3] > 0.7 || n[1] * nt[1] + n[2] * nt[2] + n[3] * nt[3] > 0.9)
+            on ? 1 : n[3] > 0.7 ? 3 : 2
+        end
         M = mats[c]
         SF[I, J, k, SF_CH] = Ch; SF[I, J, k, SF_EPS] = M.ε; SF[I, J, k, SF_K1] = 2 * M.λ / M.d[1]
         SF[I, J, k, SF_CLS] = c

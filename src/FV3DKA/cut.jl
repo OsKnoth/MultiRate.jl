@@ -28,11 +28,16 @@ const NCC = 26
 # ------------------------------------------------------------------ tile geometry
 
 """
-    CutGrid(g3::FV3D.Grid3D; px = 1, py = 1, cx = 0, cy = 0, backend = CPU())
+    CutGrid(g3::FV3D.Grid3D; px = 1, py = 1, cx = 0, cy = 0, backend = CPU(), lateral = :periodic, walls = false)
 
-Tile (cx, cy) of a px × py decomposition of the Cartesian cut-cell grid g3 (periodic in x, y): the fractions of g3 on
-the tile with halo (arrays (nxh+1, nyh+1, nz+1) on the device: the outer faces of the right and upper halo cells
-included).
+Tile (cx, cy) of a px × py decomposition of the Cartesian cut-cell grid g3: the fractions of g3 on the tile with halo
+(arrays (nxh+1, nyh+1, nz+1) on the device: the outer faces of the right and upper halo cells included).
+`lateral = :periodic` (default): periodic in x and y. `lateral = :open`: the domain edges are open boundaries
+(`CutKA` with a nudging frame, Davies): the halo cells beyond the edges get the geometry of the edge cells, the
+boundary faces x = 0 (the face of g3) and x = Lx (that of the last column, g3 has no face there; likewise y); the
+halo is filled after every exchange (`_open_fill!`): zero gradient, with `walls = true` (the twin grid of the
+Rosenbrock linear algebra) zero and the boundary faces closed (the normal velocity there is prescribed, its
+increment zero: the stencils of the acoustic multigrid lose these couplings by themselves).
 """
 struct CutGrid{M3,M1} <: AbstractTileGrid
     nx::Int; ny::Int; nz::Int
@@ -49,26 +54,78 @@ struct CutGrid{M3,M1} <: AbstractTileGrid
     zf::Vector{Float64}
     px::Int; py::Int
     g3::FV3D.Grid3D                          # the global grid (host; tile models of the AMF preconditioner)
+    open::Bool                               # lateral = :open
+    walls::Bool                              # open: boundary faces closed, halo zero (twin grid of the linear algebra)
+    edges::NTuple{4,Bool}                    # open: the tile touches the west, east, south, north domain edge
 end
 
-function CutGrid(g3::FV3D.Grid3D; px::Int = 1, py::Int = 1, cx::Int = 0, cy::Int = 0, backend = CPU())
+function CutGrid(g3::FV3D.Grid3D; px::Int = 1, py::Int = 1, cx::Int = 0, cy::Int = 0, backend = CPU(),
+                 lateral::Symbol = :periodic, walls::Bool = false)
     (g3.follow || g3.recon !== :ash) && error("CutGrid: Cartesian cut cells with recon = :ash")
+    lateral in (:periodic, :open) || error("CutGrid: lateral = :periodic or :open")
+    op = lateral === :open
     nx, ny, nz = g3.nx, g3.ny, g3.nz
     (nx % px == 0 && ny % py == 0) || error("CutGrid: nx, ny must be divisible by px, py")
     nxl, nyl = nx ÷ px, ny ÷ py
     (nxl >= 3 && nyl >= 3) || error("CutGrid: tiles need at least 3 cells per direction")
     i0, j0 = cx * nxl, cy * nyl
     nxh, nyh = nxl + 2HALO, nyl + 2HALO
-    gi(I) = mod1(i0 + I - HALO, nx); gj(J) = mod1(j0 + J - HALO, ny)
+    # cells: periodic image, or (open) the edge cell for the halo beyond the domain
+    gi(I) = op ? clamp(i0 + I - HALO, 1, nx) : mod1(i0 + I - HALO, nx)
+    gj(J) = op ? clamp(j0 + J - HALO, 1, ny) : mod1(j0 + J - HALO, ny)
     slab(A, nk) = [k <= nk ? Float64(A[gi(I), gj(J), k]) : 0.0 for I in 1:nxh+1, J in 1:nyh+1, k in 1:nz+1]
+    # x-faces (left face of cell i, i = 1 … nx + 1): open: x = 0 the face of g3 (if its cell is fluid), x = Lx that of
+    # the last column (if fluid); beyond the edges the boundary face; walls: the boundary faces closed
+    function fx(A, V, i, j, k, n)
+        op || return Float64(A[mod1(i, n), j, k])
+        i <= 1 && return walls ? 0.0 : (V(1) > 0 ? Float64(A[1, j, k]) : 0.0)
+        i >= n + 1 && return walls ? 0.0 : (V(n) > 0 ? Float64(A[n, j, k]) : 0.0)
+        return Float64(A[i, j, k])
+    end
+    slabx(A) = [k <= nz ? fx(A, i -> g3.Vf[i, gj(J), k], i0 + I - HALO, gj(J), k, nx) : 0.0 for I in 1:nxh+1, J in 1:nyh+1, k in 1:nz+1]
+    slaby(A) = (At = permutedims(A, (2, 1, 3));
+                [k <= nz ? fx(At, j -> g3.Vf[gi(I), j, k], j0 + J - HALO, gi(I), k, ny) : 0.0 for I in 1:nxh+1, J in 1:nyh+1, k in 1:nz+1])
+    Ax, Ay = slabx(g3.Ax), slaby(g3.Ay)
+    Mx, My = op ? slabx(g3.Mx) : slab(g3.Mx, nz), op ? slaby(g3.My) : slab(g3.My, nz)
     gr = [k == 1 && g3.full[gi(I), gj(J), 1] ? 1.0 : 0.0 for I in 1:nxh+1, J in 1:nyh+1, k in 1:nz+1]
+    edges = op ? (i0 == 0, i0 + nxl == nx, j0 == 0, j0 + nyl == ny) : (false, false, false, false)
     dev(a) = (b = KA.allocate(backend, Float64, size(a)...); copyto!(b, a); b)
     return CutGrid(nx, ny, nz, nxl, nyl, i0, j0, nxh, nyh, g3.dx, g3.dy, g3.dz, g3.H,
-                   dev(slab(g3.Vf, nz)), dev(slab(g3.invV, nz)), dev(slab(g3.Ax, nz)), dev(slab(g3.Ay, nz)),
-                   dev(slab(g3.Az, nz + 1)), dev(slab(g3.mask, nz)), dev(slab(g3.Mx, nz)), dev(slab(g3.My, nz)), dev(gr),
-                   dev(vcat(g3.dzc, g3.dzc[nz])), dev(g3.dzf), dev(g3.wlo), g3.lim, collect(g3.zf), px, py, g3)
+                   dev(slab(g3.Vf, nz)), dev(slab(g3.invV, nz)), dev(Ax), dev(Ay),
+                   dev(slab(g3.Az, nz + 1)), dev(slab(g3.mask, nz)), dev(Mx), dev(My), dev(gr),
+                   dev(vcat(g3.dzc, g3.dzc[nz])), dev(g3.dzf), dev(g3.wlo), g3.lim, collect(g3.zf), px, py, g3,
+                   op, op && walls, edges)
 end
 KA.get_backend(g::CutGrid) = KA.get_backend(g.Vf)
+_open_edges(g::CutGrid) = g.edges
+
+# halo of the open edges after an exchange: zero gradient (the edge cell / face), or zero (walls)
+@kernel function _k_openx!(A, I0, Isrc, zero, vars)
+    J, k, n = @index(Global, NTuple)
+    @inbounds A[I0, J, k, vars[n]] = zero ? 0.0 : A[Isrc, J, k, vars[n]]
+end
+@kernel function _k_openy!(A, J0, Jsrc, zero, vars)
+    I, k, n = @index(Global, NTuple)
+    @inbounds A[I, J0, k, vars[n]] = zero ? 0.0 : A[I, Jsrc, k, vars[n]]
+end
+function _open_fill!(A, g::CutGrid, vars)
+    g.open || return A
+    B = _as4(A)
+    be = KA.get_backend(B)
+    nk, nv = size(B, 3), length(vars)
+    ow, oe, os, on = g.edges
+    z = g.walls
+    for h in 1:HALO
+        ow && _k_openx!(be)(B, HALO + 1 - h, HALO + 1, z, vars; ndrange = (g.nyh, nk, nv))
+        oe && _k_openx!(be)(B, HALO + g.nxl + h, HALO + g.nxl, z, vars; ndrange = (g.nyh, nk, nv))
+    end
+    for h in 1:HALO                                    # rows over the whole x range (corners)
+        os && _k_openy!(be)(B, HALO + 1 - h, HALO + 1, z, vars; ndrange = (g.nxh, nk, nv))
+        on && _k_openy!(be)(B, HALO + g.nyl + h, HALO + g.nyl, z, vars; ndrange = (g.nxh, nk, nv))
+    end
+    KA.synchronize(be)
+    return A
+end
 """The geometry arrays as a named tuple (kernel argument)."""
 _geo(g::CutGrid) = (Vf = g.Vf, iV = g.iV, Ax = g.Ax, Ay = g.Ay, Az = g.Az, msk = g.msk, Mx = g.Mx, My = g.My, gr = g.gr,
                      dzc = g.dzc, dzf = g.dzf, wlo = g.wlo, lim = g.lim)
@@ -149,7 +206,12 @@ column solve (no matrix, no communication; with the matrix-free product J v = G_
 assembled matrix at all), `:amf` the approximate matrix factorization of the tile (with one halo column as overlap in
 decomposed directions, restricted additive Schwarz; host assembly and sparse LU per stage: fewer iterations, but on
 the bell hill 42 s against 24 s per step). `nudge = (; x0, x1, αmax, u, v, θ)`: nudging zone x0 ≤ x ≤ x1 towards the
-profiles u(z), v(z), θ(z) (as `FV3D.with_nudging`). `prec = :mask` (with vertical = :explicit): the
+profiles u(z), v(z), θ(z) (as `FV3D.with_nudging`); `nudge = (; frame = w, αmax, u, v, θ)`: a lateral frame of width w
+along all four edges (rate αmax cos²(π d/2w), d the distance to the nearest edge; U, V, Θ towards the profiles, W
+towards 0), the periodic domain as a limited area; new profiles in time by `ka_set_nudging!(m; u, v, θ)`. Open lateral
+boundaries (grid `CutGrid(g3; lateral = :open)`, Rosenbrock only): the frame with `ρ` (the density profile of the
+boundary) and optionally `τmass` (relaxation time of the domain mass, 300 s); the targets are also the boundary values
+(`OpenBC`). `prec = :mask` (with vertical = :explicit): the
 masked AMF preconditioner with switchable inner solvers, `mask = (acoustic = :cg | :jacobi | :bicgstab | :hostlu,
 advection = :bicgstab | :jacobi | :hostlu, tol, maxit)` (cut_mask.jl). `vertical`: `:implicit` (HEVI: the vertical acoustics and
 gravity implicit in every column; for Δz ≪ Δx, hills) or `:explicit` (implicit only on the faces of the masked cells,
@@ -157,7 +219,7 @@ outside the mask all three directions explicit in the Verlet sub-steps, gravity 
 buildings). `pvar = :p`: the pressure as a sixth prognostic variable (state slot CP; Rosenbrock only, `CutRos`).
 `drag = (; z0 = 0.1, ground = true)`: surface drag of the momenta at the walls and the ground as ASAM (log-law C_d with
 roughness length z0, cut_drag.jl), explicit in the slow part; `nothing` (default): free slip. `surface = (; ground,
-wall, roof, forcing, nrays)` (with drag): the surface energy balance (cut_surface.jl: skin temperature at every stage,
+wall, roof, forcing, nrays, zs)` (with drag; zs(x, y): the terrain height for the classes of the facets): the surface energy balance (cut_surface.jl: skin temperature at every stage,
 sensible heat flux into Θ, conduction layers by `ka_surface_step!` after every step, sun and shadows); start with
 `ka_surface_init!(m, Q)`. `smagorinsky = FV3D.Smagorinsky(; cs, Pr, stability, scotti, ν0, νmax)`: the
 Smagorinsky–Lilly SGS model of ASAM (cut_sgs.jl; wall cells ℓ = min(C_s Δ, κ d_L) with the drag), explicit in S.
@@ -182,6 +244,25 @@ struct CutKA{G<:CutGrid,D<:AbstractDecomp,A1,W<:CutWork}
     drag::Any                                      # surface drag (cut_drag.jl) or nothing (free slip)
     surf::Any                                      # surface energy balance (cut_surface.jl) or nothing
     sgs::Any                                       # Smagorinsky subgrid-scale model (cut_sgs.jl) or nothing
+    ob::Any                                        # open lateral boundaries (`OpenBC`) or nothing (periodic)
+end
+
+"""
+Open lateral boundaries of a CutKA model (CutGrid lateral = :open, Davies): the halo cells beyond the domain edges
+hold the target state of the nudging (ρ_t, ρ_t u_t, ρ_t v_t, 0, ρ_t θ_t), the normal momentum on the boundary faces is
+prescribed, ρ_t (u_t·n + δu) with one outward velocity δu for all boundary faces that keeps the mass of the domain:
+δu = (F_in + (M - M₀)/τ)/A_ρ, F_in the net inflow of the targets through the open boundary faces, A_ρ = Σ ρ_t A,
+M₀ the mass at the first use. Inflow faces take the halo value (first order), outflow faces the upwind reconstruction
+of the interior; the tendency of the prescribed boundary momenta is zero, the linear algebra (twin grid with walls)
+leaves them unchanged.
+"""
+mutable struct OpenBC{A}
+    a::Matrix{Float64}                             # (nz, 4): open area of the boundary faces of the tile per level (W, E, S, N)
+    Wm::A                                          # Vf Δx Δy Δz of the interior cells (mass of the tile)
+    Fin::Float64; Aρ::Float64                      # net inflow of the targets and Σ ρ_t A (global)
+    M0::Float64                                    # mass at the first use (NaN before)
+    τ::Float64                                     # relaxation time of the mass (s)
+    δu::Float64                                    # outward velocity of the last fill
 end
 """Number of state variables: 5 (ρ, U, V, W, Θ) or 6 (and p, pvar = :p)."""
 nvc(m::CutKA) = m.pv ? NVC + 1 : NVC
@@ -196,6 +277,11 @@ function CutKA(g::CutGrid, dec::AbstractDecomp = SerialDecomp(); gas::Gas = Gas(
     prec === :mask && vertical !== :explicit && error("prec = :mask needs vertical = :explicit (gravity explicit)")
     vertical in (:implicit, :explicit) || error("vertical: :implicit (HEVI) or :explicit (implicit only in the mask)")
     prec in (:amf, :columns, :mask) || error("prec: :amf, :columns or :mask")
+    if g.open && !g.walls
+        (nudge !== nothing && haskey(nudge, :frame) && haskey(nudge, :ρ)) ||
+            error("lateral = :open needs nudge = (; frame, αmax, u, v, θ, ρ) (targets of the boundary, ρ_t(z))")
+        prec === :columns || error("lateral = :open: prec = :columns (Rosenbrock, CutRos)")
+    end
     be = KA.get_backend(g)
     damp = zeros(g.nz + 1)
     if sponge !== nothing
@@ -213,19 +299,47 @@ function CutKA(g::CutGrid, dec::AbstractDecomp = SerialDecomp(); gas::Gas = Gas(
     nd = nothing
     if nudge !== nothing
         g3 = g.g3
-        f(p) = p isa Number ? (z -> Float64(p)) : p
-        a(x) = FV3D.nudging_rate(x, nudge.x0, nudge.x1, get(nudge, :αmax, 0.5), g3.Lx)
+        αmax = get(nudge, :αmax, 0.5)
+        if haskey(nudge, :frame)                       # lateral frame of width w along all four edges
+            w = Float64(nudge.frame)
+            r(d) = d < w ? cos(π / 2 * d / w)^2 : 0.0
+            a = (x, y) -> αmax * max(r(min(x, g3.Lx - x)), r(min(y, g3.Ly - y)))
+        else                                           # strip x0 ≤ x ≤ x1
+            a = (x, y) -> FV3D.nudging_rate(x, nudge.x0, nudge.x1, αmax, g3.Lx)
+        end
         xc(I) = (g.i0 + I - HALO - 0.5) * g.dx; xf(I) = (g.i0 + I - HALO - 1) * g.dx
+        yc(J) = (g.j0 + J - HALO - 0.5) * g.dy; yf(J) = (g.j0 + J - HALO - 1) * g.dy
         dev(A) = (b = KA.allocate(be, Float64, size(A)...); copyto!(b, A); b)
-        prof(p) = dev([k <= g.nz ? f(p)(g3.zc[k]) : 0.0 for k in 1:g.nz+1])
-        nd = (αc = dev([a(xc(I)) for I in 1:g.nxh+1, J in 1:g.nyh+1]), αx = dev([a(xf(I)) for I in 1:g.nxh+1, J in 1:g.nyh+1]),
-              u = prof(nudge.u), v = prof(get(nudge, :v, 0.0)), θ = prof(nudge.θ))
+        nd = (αc = dev([a(mod(xc(I), g3.Lx), mod(yc(J), g3.Ly)) for I in 1:g.nxh+1, J in 1:g.nyh+1]),
+              αx = dev([a(mod(xf(I), g3.Lx), mod(yc(J), g3.Ly)) for I in 1:g.nxh+1, J in 1:g.nyh+1]),
+              αy = dev([a(mod(xc(I), g3.Lx), mod(yf(J), g3.Ly)) for I in 1:g.nxh+1, J in 1:g.nyh+1]),
+              u = KA.zeros(be, Float64, g.nz + 1), v = KA.zeros(be, Float64, g.nz + 1), θ = KA.zeros(be, Float64, g.nz + 1),
+              ρ = KA.zeros(be, Float64, g.nz + 1))
+        _set_nudging!(nd, g3, nudge.u, get(nudge, :v, 0.0), nudge.θ, get(nudge, :ρ, nothing))
+    end
+    ob = nothing
+    if g.open && !g.walls                              # open area of the boundary faces of the tile per level
+        Ax, Ay, Vf = Array(g.Ax), Array(g.Ay), Array(g.Vf)
+        ow, oe, os, on = g.edges
+        a = zeros(g.nz, 4)
+        for k in 1:g.nz
+            s = g.dy * (g.zf[k+1] - g.zf[k]); t = g.dx * (g.zf[k+1] - g.zf[k])
+            Jr, Ir = HALO+1:HALO+g.nyl, HALO+1:HALO+g.nxl
+            ow && (a[k, 1] = s * sum(Ax[HALO+1, J, k] for J in Jr))
+            oe && (a[k, 2] = s * sum(Ax[HALO+g.nxl+1, J, k] for J in Jr))
+            os && (a[k, 3] = t * sum(Ay[I, HALO+1, k] for I in Ir))
+            on && (a[k, 4] = t * sum(Ay[I, HALO+g.nyl+1, k] for I in Ir))
+        end
+        Wm = KA.allocate(be, Float64, g.nxl, g.nyl, g.nz)
+        copyto!(Wm, [Vf[i+HALO, j+HALO, k] * g.dx * g.dy * (g.zf[k+1] - g.zf[k]) for i in 1:g.nxl, j in 1:g.nyl, k in 1:g.nz])
+        ob = OpenBC(a, Wm, 0.0, 0.0, NaN, Float64(get(nudge, :τmass, 300.0)), 0.0)
     end
     dr = drag === nothing ? nothing : cut_drag(g; drag...)
     mk = CutKA(g, dec, gas, dd_damp, KA.zeros(be, Float64, g.nz + 1), jform === :conservative, work, Int[], Int[], prec, prec === :amf ? CutAMF(g, gas) : nothing, Ref{Any}(nothing),
                  vertical === :implicit, Ref{Any}(nothing), nd, pvar === :p,
                  dr, surface === nothing ? nothing : cut_surface(g, dr; surface...),
-                 smagorinsky === nothing ? nothing : cut_sgs(g, smagorinsky))
+                 smagorinsky === nothing ? nothing : cut_sgs(g, smagorinsky), ob)
+    ob === nothing || _open_targets!(mk)
     prec === :mask && (mk.mprec[] = MaskAMF(mk; mask...))
     return mk
 end
@@ -301,26 +415,36 @@ end
     end
 end
 
-"""x- and y-face values (θ; F φ_f/Δx of the shifted velocities) of the interior rows, upwind tile only."""
-@kernel function _kc_facevals!(FVx, FVy, @Const(θ), @Const(SH), @Const(Fx), @Const(Fy), G, dx, dy, nxl, nyl)
+"""x- and y-face values (θ; F φ_f/Δx of the shifted velocities) of the interior rows, upwind tile only; on the faces
+of open domain edges (`edges`) the tile itself: inflow the halo value (first order), outflow the reconstruction."""
+@kernel function _kc_facevals!(FVx, FVy, @Const(θ), @Const(SH), @Const(Fx), @Const(Fy), G, dx, dy, nxl, nyl, edges)
     i, j, k = @index(Global, NTuple)
     I, J = i + HALO, j + HALO
+    ow, oe, os, on = edges
     @inbounds begin
         if j <= nyl
             F = Fx[I, J, k]
-            if _okx(I, F, nxl)
-                G.Ax[I, J, k] > 0 && (FVx[I, J, k, 1] = _cfx(θ, G, I, J, k, F))
+            ein = (ow && I == HALO + 1 && !signbit(F)) || (oe && I == HALO + nxl + 1 && signbit(F))   # inflow edge face
+            eout = (ow && I == HALO + 1) || (oe && I == HALO + nxl + 1)
+            if _okx(I, F, nxl) || eout
+                Ih = signbit(F) ? I : I - 1                                                        # upwind (halo) cell
+                G.Ax[I, J, k] > 0 && (FVx[I, J, k, 1] = ein ? θ[Ih, J, k] : _cfx(θ, G, I, J, k, F))
                 for s in 1:6
-                    FVx[I, J, k, 1+s] = F != 0 ? F * _cfx(view(SH, :, :, :, s), G, I, J, k, F) / dx : 0.0
+                    φ = view(SH, :, :, :, s)
+                    FVx[I, J, k, 1+s] = F != 0 ? F * (ein ? φ[Ih, J, k] : _cfx(φ, G, I, J, k, F)) / dx : 0.0
                 end
             end
         end
         if i <= nxl
             F = Fy[I, J, k]
-            if _okx(J, F, nyl)
-                G.Ay[I, J, k] > 0 && (FVy[I, J, k, 1] = _cfy(θ, G, I, J, k, F))
+            ein = (os && J == HALO + 1 && !signbit(F)) || (on && J == HALO + nyl + 1 && signbit(F))
+            eout = (os && J == HALO + 1) || (on && J == HALO + nyl + 1)
+            if _okx(J, F, nyl) || eout
+                Jh = signbit(F) ? J : J - 1
+                G.Ay[I, J, k] > 0 && (FVy[I, J, k, 1] = ein ? θ[I, Jh, k] : _cfy(θ, G, I, J, k, F))
                 for s in 1:6
-                    FVy[I, J, k, 1+s] = F != 0 ? F * _cfy(view(SH, :, :, :, s), G, I, J, k, F) / dy : 0.0
+                    φ = view(SH, :, :, :, s)
+                    FVy[I, J, k, 1+s] = F != 0 ? F * (ein ? φ[I, Jh, k] : _cfy(φ, G, I, J, k, F)) / dy : 0.0
                 end
             end
         end
@@ -425,11 +549,12 @@ function ka_frozen_data!(Cf, S, m::CutKA, Q)
     nz, nxh, nyh, nxl, nyl = g.nz, g.nxh, g.nyh, g.nxl, g.nyl
     _launch!(m, _kc_uv!, (nxh, nyh, nz), w.UV, Q, nxh, nyh)
     exchange!(dec, (Q, w.UV), g)
+    m.ob === nothing || _open_state!(m, Q, w.UV)                   # open edges: boundary values in the halo
     _launch!(m, _kc_uv!, (nxh, nyh, nz), w.UV, Q, nxh, nyh)
     _launch!(m, _kc_cells!, (nxh, nyh, nz + 1), w.θ, w.w, w.Fx, w.Fy, w.Fz, Q, G, nz)
     _launch!(m, _kc_shift!, (nxh, nyh, nz), w.SH, w.UV, w.w, G, nz)
     fill!(w.FVx, 0.0); fill!(w.FVy, 0.0)
-    _launch!(m, _kc_facevals!, (nxl + 1, nyl + 1, nz), w.FVx, w.FVy, w.θ, w.SH, w.Fx, w.Fy, G, g.dx, g.dy, nxl, nyl)
+    _launch!(m, _kc_facevals!, (nxl + 1, nyl + 1, nz), w.FVx, w.FVy, w.θ, w.SH, w.Fx, w.Fy, G, g.dx, g.dy, nxl, nyl, g.edges)
     merge_faces!(dec, w.FVx, w.Fx, w.FVy, w.Fy, g)
     fill!(Cf, 0.0); fill!(S, 0.0)
     _launch!(m, _kc_coefs!, (nxl + 1, nyl + 1, nz + 1), Cf, Q, w.FVx, w.FVy, w.θ, w.Fx, w.Fy, w.Fz, G, m.gas, nz, nxl, nyl)
@@ -452,7 +577,7 @@ end
 end
 
 """S += nudging tendencies on the interior (FV3D `nudge!`): U, V, W towards ρ̄ u_t, ρ̄ v_t, 0, Θ towards ρ θ_t."""
-@kernel function _kc_nudge!(S, @Const(Q), αc, αx, ut, vt, θt, G, nz)
+@kernel function _kc_nudge!(S, @Const(Q), αc, αx, αy, ut, vt, θt, G, nz)
     i, j, k = @index(Global, NTuple)
     I, J = i + HALO, j + HALO
     @inbounds begin
@@ -464,11 +589,129 @@ end
         end
         a = αx[I, J]
         (a > 0 && G.Ax[I, J, k] > 0) && (S[I, J, k, CU] -= a * (Q[I, J, k, CU] - 0.5 * (Q[I-1, J, k, CR] + ρc) * ut[k]))
-        a = αc[I, J]
+        a = αy[I, J]
         (a > 0 && G.Ay[I, J, k] > 0) && (S[I, J, k, CV] -= a * (Q[I, J, k, CV] - 0.5 * (Q[I, J-1, k, CR] + ρc) * vt[k]))
     end
 end
-_ka_nudge!(S, m, nd, Q, G) = (g = m.grid; _launch!(m, _kc_nudge!, (g.nxl, g.nyl, g.nz), S, Q, nd.αc, nd.αx, nd.u, nd.v, nd.θ, G, g.nz))
+_ka_nudge!(S, m, nd, Q, G) = (g = m.grid; _launch!(m, _kc_nudge!, (g.nxl, g.nyl, g.nz), S, Q, nd.αc, nd.αx, nd.αy, nd.u, nd.v, nd.θ, G, g.nz))
+"""Target profiles of the nudging at the cell levels: numbers, functions of z or vectors (nz); ρ (open boundaries)
+only if given."""
+function _set_nudging!(nd, g3, u, v, θ, ρ = nothing)
+    f(p) = p isa Number ? (z -> Float64(p)) : p isa AbstractVector ? (z -> p[FV3D.level(g3, z)]) : p
+    for (d, p) in ((nd.u, u), (nd.v, v), (nd.θ, θ), (nd.ρ, ρ))
+        p === nothing && continue
+        copyto!(d, [k <= g3.nz ? Float64(f(p)(g3.zc[k])) : 0.0 for k in 1:g3.nz+1])
+    end
+    return nd
+end
+"""
+    ka_set_nudging!(m; u, v, θ, ρ = nothing)
+
+New target profiles of the nudging zone (numbers, functions of the height z of the model or vectors of the levels),
+e.g. interpolated in time between the hours of a driving model; the rates stay. With open lateral boundaries they are
+also the boundary values (ρ: the density of the boundary, kept if not given).
+"""
+function ka_set_nudging!(m::CutKA; u, v = 0.0, θ, ρ = nothing)
+    m.nudge === nothing && error("ka_set_nudging!: model without nudging")
+    _set_nudging!(m.nudge, m.grid.g3, u, v, θ, ρ)
+    m.ob === nothing || _open_targets!(m)
+    return m
+end
+
+# ------------------------------------------------------------------ open lateral boundaries
+
+"""Net inflow F_in and Σ ρ_t A of the targets through the open boundary faces (global; after new targets)."""
+function _open_targets!(m::CutKA)
+    ob, nd = m.ob, m.nudge
+    ρ, u, v = Array(nd.ρ), Array(nd.u), Array(nd.v)
+    a = ob.a
+    Fin = sum(ρ[k] * (u[k] * (a[k, 1] - a[k, 2]) + v[k] * (a[k, 3] - a[k, 4])) for k in 1:m.grid.nz)
+    Aρ = sum(ρ[k] * (a[k, 1] + a[k, 2] + a[k, 3] + a[k, 4]) for k in 1:m.grid.nz)
+    ob.Fin = allreduce_sum(m.dec, Fin); ob.Aρ = allreduce_sum(m.dec, Aρ)
+    return ob
+end
+"""Mass of the fluid in the domain (global)."""
+function open_mass(m::CutKA, Q)
+    g = m.grid
+    return allreduce_sum(m.dec, sum(m.ob.Wm .* view(Q, HALO+1:HALO+g.nxl, HALO+1:HALO+g.nyl, 1:g.nz, CR)))
+end
+
+# halo cells beyond the open edges: the target state; the boundary faces: ρ_t (u_t·n + δu) (u_b: boundary velocity)
+@inline function _ob_cell!(Q, I, J, k, ρt, ut, vt, θt, nz, pv, gas)
+    if k <= nz
+        Q[I, J, k, CR] = ρt; Q[I, J, k, CU] = ρt * ut; Q[I, J, k, CV] = ρt * vt; Q[I, J, k, CT] = ρt * θt
+        pv && (Q[I, J, k, CP] = FV3D.pressure(gas, ρt * θt))
+    end
+    Q[I, J, k, CW] = 0.0
+end
+@kernel function _kc_openx!(Q, UV, ρt, ut, vt, θt, δu, ow, oe, nxl, nz, pv, gas)
+    J, k = @index(Global, NTuple)
+    @inbounds begin
+        kk = min(k, nz)
+        r, u, v, t = ρt[kk], ut[kk], vt[kk], θt[kk]
+        if ow                                          # west: halo cells, the face beyond, the boundary face x = 0
+            ub = u - δu
+            for I in 1:HALO
+                _ob_cell!(Q, I, J, k, r, ub, v, t, nz, pv, gas)
+            end
+            k <= nz && (Q[HALO+1, J, k, CU] = r * ub; UV[1, J, k, 1] = ub)
+        end
+        if oe                                          # east: halo cells, the boundary face x = Lx (in the halo)
+            ub = u + δu
+            for I in HALO+nxl+1:2HALO+nxl
+                _ob_cell!(Q, I, J, k, r, ub, v, t, nz, pv, gas)
+            end
+            k <= nz && (UV[2HALO+nxl, J, k, 3] = ub)
+        end
+    end
+end
+@kernel function _kc_openy!(Q, UV, ρt, ut, vt, θt, δu, os, on, nyl, nz, pv, gas)
+    I, k = @index(Global, NTuple)
+    @inbounds begin
+        kk = min(k, nz)
+        r, u, v, t = ρt[kk], ut[kk], vt[kk], θt[kk]
+        if os
+            vb = v - δu
+            for J in 1:HALO
+                _ob_cell!(Q, I, J, k, r, u, vb, t, nz, pv, gas)
+            end
+            k <= nz && (Q[I, HALO+1, k, CV] = r * vb; UV[I, 1, k, 2] = vb)
+        end
+        if on
+            vb = v + δu
+            for J in HALO+nyl+1:2HALO+nyl
+                _ob_cell!(Q, I, J, k, r, u, vb, t, nz, pv, gas)
+            end
+            k <= nz && (UV[I, 2HALO+nyl, k, 4] = vb)
+        end
+    end
+end
+"""Boundary values of the state Q (after the exchange): the halo beyond the open edges and the prescribed normal
+momenta of the boundary faces; δu from the mass of Q."""
+function _open_state!(m::CutKA, Q, UV)
+    ob, nd, g = m.ob, m.nudge, m.grid
+    M = open_mass(m, Q)
+    isnan(ob.M0) && (ob.M0 = M)
+    ob.δu = ob.Aρ > 0 ? (ob.Fin + (M - ob.M0) / ob.τ) / ob.Aρ : 0.0
+    ow, oe, os, on = g.edges
+    (ow || oe) && _launch!(m, _kc_openx!, (g.nyh, g.nz + 1), Q, UV, nd.ρ, nd.u, nd.v, nd.θ, ob.δu, ow, oe, g.nxl, g.nz, m.pv, m.gas)
+    (os || on) && _launch!(m, _kc_openy!, (g.nxh, g.nz + 1), Q, UV, nd.ρ, nd.u, nd.v, nd.θ, ob.δu, os, on, g.nyl, g.nz, m.pv, m.gas)
+    return Q
+end
+@kernel function _kc_open_rows!(out, ow, os, nxl, nyl)
+    i, k = @index(Global, NTuple)
+    @inbounds begin
+        ow && i <= nyl && (out[HALO+1, HALO+i, k, CU] = 0.0)
+        os && i <= nxl && (out[HALO+i, HALO+1, k, CV] = 0.0)
+    end
+end
+"""Zero tendency of the prescribed boundary momenta (west x-faces, south y-faces of the interior)."""
+function _open_rows!(m::CutKA, out)
+    g = m.grid
+    ow, _, os, _ = g.edges
+    (ow || os) && _launch!(m, _kc_open_rows!, (max(g.nxl, g.nyl), g.nz + 1), out, ow, os, g.nxl, g.nyl)
+    return out
+end
 
 # ------------------------------------------------------------------ fast part
 
@@ -728,6 +971,7 @@ function ka_rhs!(out, m::CutKA, Q, Cf = ka_zeros(m, NCC), S = ka_zeros(m), tmp =
     ka_hthermo!(out, m, Cf, Q, S)
     ka_hmomentum!(tmp, m, Cf, Q, S); out .+= tmp
     ka_vertical!(tmp, m, Cf, Q); out .+= tmp
+    m.ob === nothing || _open_rows!(m, out)                       # prescribed boundary momenta
     return out
 end
 
@@ -1209,6 +1453,7 @@ One MIS step (TimeStepping `frozen_mis_step!` with fast = :hevi) of the cut-cell
 function ka_mis_step!(m::CutKA, q, Δt, tab::MISTableau, w::CutMISWork; nsub::Int = 12, tol::Real = 1e-8,
                       krylov::Symbol = :gmres, smdiv::Real = 0.0)
     m.pv && error("pvar = :p: Rosenbrock only (ka_ros_step!)")
+    m.grid.open && error("lateral = :open: Rosenbrock only (ka_ros_step!)")
     for i in 1:nstages(tab)
         i == 1 ? (w.Y .= q) : (@. w.Y = q + w.ΔY[i-1])
         ka_frozen_data!(w.C[i], w.S[i], m, w.Y)

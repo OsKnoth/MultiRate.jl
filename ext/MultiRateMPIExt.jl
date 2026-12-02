@@ -12,6 +12,7 @@ module MultiRateMPIExt
 using MultiRate, MPI
 using KernelAbstractions
 const KA = KernelAbstractions
+import MultiRate.FV3DKA: _open_fill!, _open_edges
 import MultiRate.FV3DKA: exchange!, merge_faces!, allreduce_sum, allreduce_max, allreduce_min, mpi_decomp,
                          decomp_dims, decomp_coords, start_halo!, finish_halo!, init_exchange!, allgather!, decomp_size
 using MultiRate.FV3DKA: AbstractDecomp, HALO, KAGrid, AbstractTileGrid, _as4, exchange_length
@@ -136,10 +137,12 @@ end
 
 function exchange!(d::MPIDecomp, A, g::AbstractTileGrid, vars::Tuple = Tuple(1:size(_as4(A), 4)))
     _exchange_items!(d, [(A, v) for v in vars], g)
+    _open_fill!(_as4(A), g, vars)                                  # open domain edges (CutGrid lateral = :open)
     return A
 end
 function exchange!(d::MPIDecomp, As::Tuple, g::AbstractTileGrid)
     _exchange_items!(d, [(A, v) for A in As for v in 1:size(_as4(A), 4)], g)
+    foreach(A -> _open_fill!(_as4(A), g, Tuple(1:size(_as4(A), 4))), As)
     return As
 end
 
@@ -163,8 +166,9 @@ function merge_faces!(d::MPIDecomp, Ax, Fx, Ay, Fy, g::AbstractTileGrid)
         _sync(A)
         _sendrecv!(d, b, n, (lo, hi)); MPI.Waitall(b.reqs)
         fromlo, fromhi = _slab(b.recv[lo], 0, dims), _slab(b.recv[hi], 0, dims)
-        sl(A, l) .= ifelse.(signbit.(sF(l)), Al, fromlo)            # flow from lo: lo's value
-        sl(A, r) .= ifelse.(signbit.(sF(r)), fromhi, Ar)            # flow from hi: hi's value
+        elo, ehi = _open_edges(g)[2dir-1], _open_edges(g)[2dir]  # open domain edges: the tile's own value
+        elo || (sl(A, l) .= ifelse.(signbit.(sF(l)), Al, fromlo))   # flow from lo: lo's value
+        ehi || (sl(A, r) .= ifelse.(signbit.(sF(r)), fromhi, Ar))   # flow from hi: hi's value
         _sync(A)                                                   # buffers free for the next direction
     end
     return nothing
@@ -226,6 +230,8 @@ function finish_halo!(d::MPIDecomp, h::HaloHandle)
     _k_unpackx!(be)(h.A, rb[E_], H + nxl + 1, h.vars; ndrange = (nyl, nk, nv))    # from the east: east halo
     _k_unpacky!(be)(h.A, rb[S_], 1, h.vars; ndrange = (nxl, nk, nv))
     _k_unpacky!(be)(h.A, rb[N_], H + nyl + 1, h.vars; ndrange = (nxl, nk, nv))
+    KA.synchronize(be)
+    _open_fill!(h.A, g, h.vars)                                   # open domain edges (CutGrid lateral = :open)
     return nothing
 end
 finish_halo!(::MPIDecomp, ::Nothing) = nothing

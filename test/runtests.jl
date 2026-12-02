@@ -1919,6 +1919,43 @@ end
     @test_throws ErrorException K.CutKA(K.CutGrid(g3); gas, prec = :mask)                      # needs vertical = :explicit
 end
 
+@testset "Buildings: orography as cut cells (terrain ∪ buildings), DEM reader, periodic blending" begin
+    BD = MultiRate.Buildings
+    zs(x, y) = 24.0 * exp(-((x - 64)^2 + (y - 32)^2) / 30^2)
+    b = BD.BuildingPolygon(1, [[(78.0, 26.0, 36.0), (90.0, 26.0, 36.0), (90.0, 38.0, 36.0), (78.0, 38.0, 36.0)]])
+    Lx, Ly, Hh = 128.0, 64.0, 80.0
+    for polys in (BD.BuildingPolygon[], [b])
+        φ = BD.building_levelset(polys; origin = (0.0, 0.0), L = (Lx, Ly), z0 = 0.0, terrain = zs)
+        cg = BD.cut_geometry(φ; Δx = 4.0, zf = collect(0.0:4.0:Hh), nsub = (8, 8), δsub = 0.5)
+        V = sum(cg.Vf[i, j, k] * 4.0 for i in 1:cg.nx, j in 1:cg.ny, k in 1:cg.nz) * 16
+        top(x, y) = (!isempty(polys) && 78 <= x <= 90 && 26 <= y <= 38) ? max(36.0, zs(x, y)) : zs(x, y)
+        n = 512; hx = Lx / n; hy = Ly / (n ÷ 2)
+        Vs = sum(top((i - 0.5) * hx, (j - 0.5) * hy) for i in 1:n, j in 1:n÷2) * hx * hy
+        @test V ≈ Lx * Ly * Hh - Vs rtol = 2e-5
+        @test BD.ground_at(φ, 64.0, 32.0) ≈ 24.0
+    end
+    # DEM reader: XYZ tile with a gap, ESRI ASCII grid
+    dir = mktempdir()
+    open(joinpath(dir, "t.xyz"), "w") do io
+        for y in 0.0:2.0:10.0, x in 100.0:2.0:110.0
+            (x, y) == (104.0, 4.0) && continue
+            println(io, x, " ", y, " ", 50 + 0.1x + 0.2y)
+        end
+    end
+    T = BD.read_terrain(joinpath(dir, "t.xyz"))
+    @test T.δx == 2.0 && size(T.h) == (6, 6)
+    @test T(105.0, 3.0) ≈ 50 + 10.5 + 0.6
+    @test T.h[3, 3] ≈ 50 + 10.4 + 0.8 atol = 0.5          # the gap filled from the neighbours
+    open(joinpath(dir, "t.asc"), "w") do io
+        println(io, "ncols 3\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 10\nNODATA_value -9999")
+        println(io, "4 5 6\n1 2 3")
+    end
+    A = BD.read_terrain(joinpath(dir, "t.asc"))
+    @test A(5.0, 5.0) ≈ 1 && A(25.0, 15.0) ≈ 6
+    zp = BD.periodic_terrain((x, y) -> 0.1x + 0.05y, 100.0, 50.0; wx = 20.0, wy = 10.0)
+    @test zp(100.0, 7.0) ≈ zp(0.0, 7.0) && zp(30.0, 50.0) ≈ zp(30.0, 0.0) && zp(40.0, 20.0) ≈ 5.0
+end
+
 @testset "Buildings: CityGML LoD1/LoD2 → level set → cut-cell fractions (stretched levels)" begin
     BD = MultiRate.Buildings
     include(joinpath(@__DIR__, "buildings_citygml.jl"))
