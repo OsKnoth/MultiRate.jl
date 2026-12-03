@@ -21,7 +21,7 @@ const KARMAN = 0.4
 
 """Wall geometry and drag coefficient of the fluid cells (all cells of the tile, halo included): DG[I, J, k, 1:3] the
 unit wall normal n, DG[I, J, k, 4] = C_d F_L / V [1/m] (0 without a wall), DG[I, J, k, 5] = C_d, DG[I, J, k, 6] = d_L."""
-@kernel function _kc_draggeo!(DG, G, dx, dy, nz, z0, ground)
+@kernel function _kc_draggeo!(DG, G, dx, dy, nz, @Const(Z0), ground)
     I, J, k = @index(Global, NTuple)
     @inbounds begin
         for s in 1:6; DG[I, J, k, s] = 0.0; end
@@ -39,7 +39,7 @@ unit wall normal n, DG[I, J, k, 4] = C_d F_L / V [1/m] (0 without a wall), DG[I,
             if FL > 1e-8 * dx * dy
                 n1 /= FL; n2 /= FL; n3 /= FL
                 dL = 0.5 * sqrt((n1 * dx)^2 + (n2 * dy)^2 + (n3 * dz)^2)
-                Cd = (KARMAN / max(log(dL / z0 + 1), 0.1))^2
+                Cd = (KARMAN / max(log(dL / Z0[I, J] + 1), 0.1))^2
                 DG[I, J, k, 1] = n1; DG[I, J, k, 2] = n2; DG[I, J, k, 3] = n3
                 DG[I, J, k, 4] = Cd * FL / (G.Vf[I, J, k] * dx * dy * dz); DG[I, J, k, 5] = Cd; DG[I, J, k, 6] = dL
             end
@@ -94,14 +94,18 @@ end
     cut_drag(g::CutGrid; z0 = 0.1, ground = true)
 
 Drag data of the tile (`CutKA(…; drag = (; z0, ground))`): wall geometry and C_d F_L/V of the cells, the work array of
-the cell tendencies. `z0` roughness length [m] (ASAM zRauh, default 0.1 m), `ground = false`: free-slip ground (drag
-only at the building walls and roofs).
+the cell tendencies. `z0` roughness length [m] (ASAM zRauh, default 0.1 m): a number or a function z0(x, y) of the
+local coordinates (per column, e.g. water and land); `ground = false`: free-slip ground (drag only at the building
+walls and roofs).
 """
-function cut_drag(g::CutGrid; z0::Real = 0.1, ground::Bool = true)
+function cut_drag(g::CutGrid; z0 = 0.1, ground::Bool = true)
     be = KA.get_backend(g)
     DG = KA.zeros(be, Float64, g.nxh, g.nyh, g.nz + 1, 6)
-    _launch!(g, _kc_draggeo!, (g.nxh, g.nyh, g.nz), DG, _geo(g), g.dx, g.dy, g.nz, Float64(z0), ground)
-    return (z0 = Float64(z0), ground, DG, DT = KA.zeros(be, Float64, g.nxh, g.nyh, g.nz + 1, 6))
+    xc(I) = (g.i0 + I - HALO - 0.5) * g.dx; yc(J) = (g.j0 + J - HALO - 0.5) * g.dy
+    Z0h = z0 isa Real ? fill(Float64(z0), g.nxh, g.nyh) : [Float64(z0(xc(I), yc(J))) for I in 1:g.nxh, J in 1:g.nyh]
+    Z0 = KA.allocate(be, Float64, g.nxh, g.nyh); copyto!(Z0, Z0h)
+    _launch!(g, _kc_draggeo!, (g.nxh, g.nyh, g.nz), DG, _geo(g), g.dx, g.dy, g.nz, Z0, ground)
+    return (z0 = z0 isa Real ? Float64(z0) : sum(Z0h) / length(Z0h), ground, DG, DT = KA.zeros(be, Float64, g.nxh, g.nyh, g.nz + 1, 6))
 end
 
 """S += the surface drag (after the shift back of the advection; SH the shifted velocities of Q)."""

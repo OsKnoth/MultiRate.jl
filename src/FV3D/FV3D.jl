@@ -33,7 +33,7 @@ export Grid3D, Model3D, project3d, total3d, with_sponge, sponge!, with_nudging, 
        vertical_velocity, hydrostatic_column, balanced_state, level, FV3D_PRESSURE_FORM, iρ, iU, iV, iW, iΘ, nunknowns,
        MoistModel3D, iqv, iqc, iπ, iqr, moist_exner_state, base_state, thermo_convert, theta_e3d, qc3d, qr3d,
        moist_column_solve!, precipitation_rate, rain_courant, msed!, Smagorinsky, smagorinsky!, eddy_viscosity,
-       filter_length
+       filter_length, cell_fields, ground_height, level_slice, write_vtk, vtk_collection
 
 include("grid.jl")
 include("lsq.jl")
@@ -48,5 +48,6 @@ include("smagorinsky.jl")
 include("moist.jl")
 include("multigrid.jl")
 include("rosenbrock.jl")
+include("output.jl")
 
 end

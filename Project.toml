@@ -12,21 +12,27 @@ Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 
 [weakdeps]
+ADIOS2 = "e0ce9d3b-0dbd-416f-8264-ccca772f60ec"
 MPI = "da04e1cc-30fd-572f-bb4f-1f8673147195"
 Makie = "ee78f7c6-11fb-53f2-987a-cfe4a2b5a57a"
+WriteVTK = "64499a7a-5c06-52f2-abe2-ccb03c286192"
 
 [extensions]
+MultiRateADIOS2Ext = "ADIOS2"
 MultiRateHDF5Ext = "HDF5"
 MultiRateMPIExt = "MPI"
 MultiRateMakieExt = "Makie"
+MultiRateWriteVTKExt = "WriteVTK"
 
 [compat]
+ADIOS2 = "1.3"
 CairoMakie = "0.15.16"
 HDF5 = "0.17"
 KernelAbstractions = "0.10.0"
 LinearAlgebra = "1"
 MPI = "0.20.29"
 Makie = "0.21, 0.22, 0.23, 0.24"
+WriteVTK = "1.18"
 Printf = "1"
 SparseArrays = "1"
 julia = "1.10"

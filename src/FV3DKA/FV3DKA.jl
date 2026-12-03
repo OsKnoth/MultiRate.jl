@@ -34,7 +34,9 @@ import ..FV3D
 export KAGrid, SerialDecomp, MoistKA, ka_state, global_state, ka_rhs!, ka_mis_step!, ka_run!, ka_step_end!,
        ka_total, ka_project, ka_fields, ka_precipitation_rate, exchange!, mpi_decomp, HALO, VQR, CutGrid, CutKA,
        ka_frozen_data!, ka_vertical!, surface_stress, SurfaceMaterial, SolarForcing, ka_surface_init!, ka_surface_step!,
-       ka_radiation!, surface_fields, sun_vector, ka_set_nudging!
+       ka_radiation!, surface_fields, sun_vector, ka_set_nudging!, CellPerturbation, cell_perturb!, Probes,
+       probe_sample!, probe_stats, probe_reset!, open_mass, open_inflow!, ka_outfields!, ka_output_open,
+       ka_output!, ka_output_close, OUTFIELDS
 
 include("grid.jl")
 include("decomp.jl")
@@ -50,5 +52,6 @@ include("cut_sgs.jl")
 include("cut_mg.jl")
 include("cut_mask.jl")
 include("cut_ros.jl")
+include("cut_inflow.jl")
 
 end

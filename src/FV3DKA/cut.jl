@@ -263,6 +263,8 @@ mutable struct OpenBC{A}
     M0::Float64                                    # mass at the first use (NaN before)
     τ::Float64                                     # relaxation time of the mass (s)
     δu::Float64                                    # outward velocity of the last fill
+    fl::A                                          # (nyh, nz+1, 4) fluctuations u', v', w', θ' of the west inflow (turbulent inflow)
+    usefl::Bool                                    # add fl at the west edge (`open_inflow!`)
 end
 """Number of state variables: 5 (ρ, U, V, W, Θ) or 6 (and p, pvar = :p)."""
 nvc(m::CutKA) = m.pv ? NVC + 1 : NVC
@@ -332,7 +334,8 @@ function CutKA(g::CutGrid, dec::AbstractDecomp = SerialDecomp(); gas::Gas = Gas(
         end
         Wm = KA.allocate(be, Float64, g.nxl, g.nyl, g.nz)
         copyto!(Wm, [Vf[i+HALO, j+HALO, k] * g.dx * g.dy * (g.zf[k+1] - g.zf[k]) for i in 1:g.nxl, j in 1:g.nyl, k in 1:g.nz])
-        ob = OpenBC(a, Wm, 0.0, 0.0, NaN, Float64(get(nudge, :τmass, 300.0)), 0.0)
+        ob = OpenBC(a, Wm, 0.0, 0.0, NaN, Float64(get(nudge, :τmass, 300.0)), 0.0,
+                    KA.zeros(be, Float64, g.nyh, g.nz + 1, 4), false)
     end
     dr = drag === nothing ? nothing : cut_drag(g; drag...)
     mk = CutKA(g, dec, gas, dd_damp, KA.zeros(be, Float64, g.nz + 1), jform === :conservative, work, Int[], Int[], prec, prec === :amf ? CutAMF(g, gas) : nothing, Ref{Any}(nothing),
@@ -644,15 +647,20 @@ end
     end
     Q[I, J, k, CW] = 0.0
 end
-@kernel function _kc_openx!(Q, UV, ρt, ut, vt, θt, δu, ow, oe, nxl, nz, pv, gas)
+@kernel function _kc_openx!(Q, UV, ρt, ut, vt, θt, δu, ow, oe, nxl, nz, pv, gas, @Const(fl), usefl)
     J, k = @index(Global, NTuple)
     @inbounds begin
         kk = min(k, nz)
         r, u, v, t = ρt[kk], ut[kk], vt[kk], θt[kk]
         if ow                                          # west: halo cells, the face beyond, the boundary face x = 0
             ub = u - δu
+            vw, tw = v, t
+            if usefl                                   # turbulent inflow: the fluctuations of the plane
+                ub += fl[J, k, 1]; vw += fl[J, k, 2]; tw += fl[J, k, 4]
+            end
             for I in 1:HALO
-                _ob_cell!(Q, I, J, k, r, ub, v, t, nz, pv, gas)
+                _ob_cell!(Q, I, J, k, r, ub, vw, tw, nz, pv, gas)
+                usefl && 2 <= k <= nz && (Q[I, J, k, CW] = r * fl[J, k, 3])
             end
             k <= nz && (Q[HALO+1, J, k, CU] = r * ub; UV[1, J, k, 1] = ub)
         end
@@ -694,7 +702,8 @@ function _open_state!(m::CutKA, Q, UV)
     isnan(ob.M0) && (ob.M0 = M)
     ob.δu = ob.Aρ > 0 ? (ob.Fin + (M - ob.M0) / ob.τ) / ob.Aρ : 0.0
     ow, oe, os, on = g.edges
-    (ow || oe) && _launch!(m, _kc_openx!, (g.nyh, g.nz + 1), Q, UV, nd.ρ, nd.u, nd.v, nd.θ, ob.δu, ow, oe, g.nxl, g.nz, m.pv, m.gas)
+    (ow || oe) && _launch!(m, _kc_openx!, (g.nyh, g.nz + 1), Q, UV, nd.ρ, nd.u, nd.v, nd.θ, ob.δu, ow, oe, g.nxl, g.nz, m.pv, m.gas,
+                           ob.fl, ob.usefl)
     (os || on) && _launch!(m, _kc_openy!, (g.nxh, g.nz + 1), Q, UV, nd.ρ, nd.u, nd.v, nd.θ, ob.δu, os, on, g.nyl, g.nz, m.pv, m.gas)
     return Q
 end

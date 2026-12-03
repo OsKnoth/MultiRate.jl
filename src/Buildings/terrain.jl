@@ -24,13 +24,14 @@ end
     read_terrain(files) -> Terrain
 
 A DEM from XYZ text files (one point `x y z` per line, separators blank, comma or semicolon, e.g. the DGM1 / DGM2 of
-the German states, several tiles allowed) or an ESRI ASCII grid (`.asc`: ncols, nrows, xllcorner / xllcenter, …,
-cellsize, NODATA_value). The points of the XYZ files must lie on one regular grid (gaps are filled from the nearest
+the German states, several tiles allowed), an ESRI ASCII grid (`.asc`: ncols, nrows, xllcorner / xllcenter, …,
+cellsize, NODATA_value) or a Surfer ASCII grid (`.grd`, DSAA, e.g. the Bolund orography). The points of the XYZ files must lie on one regular grid (gaps are filled from the nearest
 neighbours of the same row or column).
 """
 function read_terrain(files)
     files isa AbstractString && (files = [files])
     all(f -> lowercase(splitext(f)[2]) == ".asc", files) && length(files) == 1 && return _read_asc(files[1])
+    all(f -> lowercase(splitext(f)[2]) == ".grd", files) && length(files) == 1 && return _read_grd(files[1])
     X = Float64[]; Y = Float64[]; Z = Float64[]
     for f in files
         for line in eachline(f)
@@ -52,6 +53,26 @@ function read_terrain(files)
     end
     _fill_gaps!(h)
     return Terrain(x0, y0, δx, δy, h)
+end
+"""Surfer GRD ASCII (DSAA): nx ny, xmin xmax, ymin ymax, zmin zmax, then the values row by row from ymin (south)."""
+function _read_grd(f)
+    v = Float64[]; hdr = String[]
+    for line in eachline(f)
+        s = split(strip(line))
+        isempty(s) && continue
+        if length(hdr) < 5
+            push!(hdr, strip(line)); continue
+        end
+        append!(v, parse.(Float64, s))
+    end
+    hdr[1] == "DSAA" || error("read_terrain: $f is no Surfer DSAA grid")
+    nx, ny = parse.(Int, split(hdr[2]))
+    xa, xb = parse.(Float64, split(hdr[3])); ya, yb = parse.(Float64, split(hdr[4]))
+    length(v) == nx * ny || error("read_terrain: $f has $(length(v)) values, $(nx * ny) expected")
+    h = collect(reshape(v, nx, ny))                                # h[i, j], i along x, row j at y_j
+    h[h .>= 1.70141e38] .= NaN                                     # Surfer blanking value
+    _fill_gaps!(h)
+    return Terrain(xa, ya, (xb - xa) / (nx - 1), (yb - ya) / (ny - 1), h)
 end
 function _read_asc(f)
     hdr = Dict{String,Float64}()
