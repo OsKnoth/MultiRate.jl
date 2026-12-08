@@ -14,7 +14,8 @@ using KernelAbstractions
 const KA = KernelAbstractions
 import MultiRate.FV3DKA: _open_fill!, _open_edges
 import MultiRate.FV3DKA: exchange!, merge_faces!, allreduce_sum, allreduce_max, allreduce_min, mpi_decomp,
-                         decomp_dims, decomp_coords, start_halo!, finish_halo!, init_exchange!, allgather!, decomp_size
+                         decomp_dims, decomp_coords, start_halo!, finish_halo!, init_exchange!, allgather!, decomp_size,
+                         allreduce_row_sum
 using MultiRate.FV3DKA: AbstractDecomp, HALO, KAGrid, AbstractTileGrid, _as4, exchange_length
 
 const W_, E_, S_, N_ = 1, 2, 3, 4
@@ -33,6 +34,7 @@ struct MPIDecomp <: AbstractDecomp
     cx::Int; cy::Int
     west::Int; east::Int; south::Int; north::Int
     buf::Base.RefValue{Any}
+    row::MPI.Comm                                  # the px ranks with the same cy (rank order cx)
 end
 _nb(d::MPIDecomp) = (d.west, d.east, d.south, d.north)
 
@@ -43,13 +45,15 @@ function mpi_decomp(px::Int, py::Int; comm = MPI.COMM_WORLD)
     cx, cy = MPI.Cart_coords(cart)
     west, east = MPI.Cart_shift(cart, 0, 1)
     south, north = MPI.Cart_shift(cart, 1, 1)
-    return MPIDecomp(cart, px, py, cx, cy, west, east, south, north, Ref{Any}(nothing))
+    row = MPI.Comm_split(cart, cy, cx)
+    return MPIDecomp(cart, px, py, cx, cy, west, east, south, north, Ref{Any}(nothing), row)
 end
 decomp_dims(d::MPIDecomp) = (d.px, d.py)
 decomp_coords(d::MPIDecomp) = (d.cx, d.cy)
 allreduce_sum(d::MPIDecomp, x) = MPI.Allreduce(x, +, d.comm)
 allreduce_max(d::MPIDecomp, x) = MPI.Allreduce(x, max, d.comm)
 allreduce_min(d::MPIDecomp, x) = MPI.Allreduce(x, min, d.comm)
+allreduce_row_sum(d::MPIDecomp, x) = d.px == 1 ? x : MPI.Allreduce(x, +, d.row)
 decomp_size(d::MPIDecomp) = MPI.Comm_size(d.comm)
 function allgather!(recv, d::MPIDecomp, send)
     KA.synchronize(KA.get_backend(send))

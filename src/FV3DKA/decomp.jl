@@ -16,6 +16,8 @@ decomp_coords(::SerialDecomp) = (0, 0)
 allreduce_sum(::SerialDecomp, x) = x
 allreduce_max(::SerialDecomp, x) = x
 allreduce_min(::SerialDecomp, x) = x
+"""Sum over the ranks of the tile row (the px tiles with the same y index; serial: the value itself)."""
+allreduce_row_sum(::SerialDecomp, x) = x
 """
     allgather!(recv, dec, send)
 

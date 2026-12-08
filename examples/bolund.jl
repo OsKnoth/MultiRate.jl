@@ -175,9 +175,10 @@ for n in 1:nspin+navg
         any(isnan, Qh) && error("NaN at step $n")
         Wv = Qh[K.HALO+1:end-K.HALO, K.HALO+1:end-K.HALO, 2:g3.nz, K.CW] ./ max.(Qh[K.HALO+1:end-K.HALO, K.HALO+1:end-K.HALO, 2:g3.nz, K.CR], 1e-9)
         wm, iw = findmax(abs, Wv)
+        ΔM = K.open_mass(m, Q) / m.ob.M0 - 1                       # collective: on every rank
         @root @printf("t = %6.1f s: max|w| %.2f m/s at x %.0f y %.0f z %.0f (local), ΔM %.1e (δu %.1e), its %.1f, %.0f s\n", n * Δt,
                       wm, (iw[1] - 0.5) * Δx + cgrid.i0 * Δx, (iw[2] - 0.5) * Δx + cgrid.j0 * Δx, g3.zf[iw[3]+1],
-                      K.open_mass(m, Q) / m.ob.M0 - 1, m.ob.δu, sum(wr.its) / max(1, length(wr.its)), time() - t0)
+                      ΔM, m.ob.δu, sum(wr.its) / max(1, length(wr.its)), time() - t0)
         empty!(wr.its); flush(stdout)
     end
 end

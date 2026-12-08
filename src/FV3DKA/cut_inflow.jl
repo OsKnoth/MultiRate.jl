@@ -134,28 +134,38 @@ end
 Turbulent inflow of the open model m at its west edge: the fluctuations (minus the mean over y of every level) of u, v,
 w, θ in the plane x = xsrc of the state Q of the model `src` (the same tile in y and the same levels: `src = m` for
 recycling from a plane of the domain, or a periodic precursor), times γ, added to the targets in the halo and on the
-boundary faces until the next call. Serial in x (the plane on this rank); the y-means over the ranks of the column.
+boundary faces until the next call. Any number of tiles in x: the tile containing the plane extracts it, the other
+tiles of its row contribute zeros, and a sum over the row (`allreduce_row_sum`) gives the plane on every tile of the
+row, in particular on the west-edge tile; the y-means are sums over all ranks (only the plane tiles contribute).
 """
 function open_inflow!(m::CutKA, src::CutKA, Q, xsrc::Real; γ::Real = 1.0)
     g, gs = m.grid, src.grid
     (g.nyh == gs.nyh && g.nz == gs.nz && g.j0 == gs.j0) || error("open_inflow!: source with other y tile or levels")
-    i = floor(Int, xsrc / gs.dx) + 1 - gs.i0
-    1 <= i <= gs.nxl || error("open_inflow!: plane x = $xsrc not on this tile")
-    be = KA.get_backend(m)
-    F = KA.zeros(be, Float64, g.nyh, g.nz + 1, 5)
-    _launch!(src, _kc_plane!, (g.nyh, g.nz + 1), F, Q, _geo(gs), i + HALO, g.nz)
-    Fh = Array(F)
+    ig = floor(Int, xsrc / gs.dx) + 1                          # global column of the plane
+    1 <= ig <= gs.nx || error("open_inflow!: plane x = $xsrc outside the source domain")
+    i = ig - gs.i0
+    own = 1 <= i <= gs.nxl
     J = HALO+1:HALO+g.nyl
-    S = zeros(g.nz + 1, 5)
-    for k in 1:g.nz, s in 1:5
-        S[k, s] = sum(Fh[J, k, s])                            # F = 0 in solid cells: sums over the fluid cells
+    Fp = zeros(g.nyh, g.nz, 5)                                 # the plane with its halo rows (zero off the plane tile)
+    if own
+        be = KA.get_backend(src)
+        F = KA.zeros(be, Float64, g.nyh, g.nz + 1, 5)
+        _launch!(src, _kc_plane!, (g.nyh, g.nz + 1), F, Q, _geo(gs), i + HALO, g.nz)
+        Fp .= Array(F)[:, 1:g.nz, :]
     end
-    S = allreduce_sum(m.dec, S)                                # y-means over the ranks of the column
+    Fp = allreduce_row_sum(m.dec, Fp)                          # the plane on every tile of the row
+    S = zeros(g.nz, 5)
+    if own                                                     # F = 0 in solid cells: sums over the fluid cells
+        for s in 1:5, k in 1:g.nz
+            S[k, s] = sum(@view Fp[J, k, s])
+        end
+    end
+    S = allreduce_sum(m.dec, S)                                # y-means over the plane tiles of all rows
     fl = zeros(g.nyh, g.nz + 1, 4)
     for k in 1:g.nz, Jj in 1:g.nyh
-        Fh[Jj, k, 5] > 0 && S[k, 5] > 0 || continue
+        Fp[Jj, k, 5] > 0 && S[k, 5] > 0 || continue
         for s in 1:4
-            fl[Jj, k, s] = γ * (Fh[Jj, k, s] - S[k, s] / S[k, 5])
+            fl[Jj, k, s] = γ * (Fp[Jj, k, s] - S[k, s] / S[k, 5])
         end
     end
     copyto!(m.ob.fl, fl); m.ob.usefl = true
