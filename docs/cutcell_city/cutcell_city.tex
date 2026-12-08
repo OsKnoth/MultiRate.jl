@@ -1,10 +1,13 @@
 \documentclass[11pt,a4paper]{article}
 \usepackage[margin=2.4cm]{geometry}
 \usepackage{amsmath,amssymb,booktabs,hyperref,graphicx}
+\usepackage{newunicodechar}
+\newunicodechar{α}{\ensuremath{\alpha}}\newunicodechar{θ}{\ensuremath{\theta}}
+\newunicodechar{ρ}{\ensuremath{\rho}}\newunicodechar{τ}{\ensuremath{\tau}}\newunicodechar{Γ}{\ensuremath{\Gamma}}
 \newcommand{\code}[1]{\texttt{#1}}
 \newcommand{\dt}{\Delta t}
 \newcommand{\dx}{\Delta x}
-\title{City-scale flow on Cartesian cut cells:\\geometry, discretization, Rosenbrock time stepping and\\the acoustic multigrid of \code{FV3DKA.CutKA}}
+\title{City-scale flow on Cartesian cut cells:\\geometry, discretization, boundary conditions, Rosenbrock time stepping and\\the acoustic multigrid of \code{FV3DKA.CutKA}}
 \author{MultiRate notes}
 \date{\today}
 \begin{document}
@@ -16,14 +19,16 @@ This note collects everything that enters the city-scale simulations with the GP
 \code{FV3DKA.CutKA}: the cut-cell generator from CityGML LoD1/LoD2 data (level set of convex prisms, exact
 volume and face fractions on Freudenthal tetrahedra, small-cell removal), the finite-volume discretization on
 the Arakawa C-grid (ASAM advection with virtual grid sizes, shift technique for the momenta, pressure gradient
-in product form or with a prognostic pressure), the boundary conditions (periodic sides, closed building walls,
-rigid lid with sponge, nudging strip), the wall functions, surface energy balance and Smagorinsky
+in product form or with a prognostic pressure), the orography as part of the same cut-cell geometry, the boundary
+conditions (periodic or open lateral boundaries with a nudging frame, closed building walls, rigid lid with sponge),
+turbulent inflow (cell perturbations, recycling, precursor), the wall functions, surface energy balance and Smagorinsky
 closure after ASAM, the Rosenbrock W-method Ros2AMF with approximate matrix factorization,
 the matrix-free GMRES with an energy-norm stopping criterion, the geometric multigrid for the acoustic factor
 (Schur complement, Galerkin coarsening, zebra line smoother, agglomeration of the coarse levels) and the
-parallelization on several GPUs. The test case is the Eisenbahnstra\ss e in Leipzig at $\dx=4$~m
+parallelization on several GPUs. The test cases are the Eisenbahnstra\ss e in Leipzig at $\dx=4$~m
 ($576\times128\times29$ cells, 1278 buildings) and a larger region of $4.6\times2.0$~km$^2$
-($1152\times512\times29$ cells, 6330 buildings).
+($1152\times512\times29$ cells, 6330 buildings), the campus of the TU Dresden with terrain driven by ICON-D2, and
+two validation cases with measurements: the Bolund hill and the MUST container array.
 \end{abstract}
 
 \tableofcontents
@@ -34,16 +39,17 @@ The dry compressible Euler equations in conservative variables, density $\rho$, 
 $\rho\mathbf u=(U,V,W)$ and $\Theta=\rho\theta$,
 \begin{align*}
 \partial_t\rho+\nabla\cdot(\rho\mathbf u)&=0,\\
-\partial_t(\rho\mathbf u)+\nabla\cdot(\rho\mathbf u\otimes\mathbf u)+\nabla p&=-\rho g\,\mathbf e_z+\mathbf F_{\text{nudge}}-\alpha(z)\,W\,\mathbf e_z,\\
-\partial_t\Theta+\nabla\cdot(\Theta\mathbf u)&=F_{\Theta,\text{nudge}},\qquad
+\partial_t(\rho\mathbf u)+\nabla\cdot(\rho\mathbf u\otimes\mathbf u)+\nabla p&=-\rho g\,\mathbf e_z+\mathbf F_{\text{nudge}}-\alpha(z)\,W\,\mathbf e_z+\mathbf F_{\text{wall}}+\nabla\cdot\boldsymbol\tau_{\text{sgs}},\\
+\partial_t\Theta+\nabla\cdot(\Theta\mathbf u)&=F_{\Theta,\text{nudge}}+F_{\Theta,\text{wall}}+\nabla\cdot\mathbf h_{\text{sgs}},\qquad
 p=p_{00}\Bigl(\frac{R\Theta}{p_{00}}\Bigr)^{\gamma}.
 \end{align*}
 No hydrostatic background state is subtracted anywhere (the full $\rho$, $p$ enter all terms).
 Without options the model is inviscid and the walls are free slip. Optional (Section~\ref{sec:wall}): the
 surface drag of the momenta and the sensible heat flux of the walls, roofs and the ground by log-law wall
 functions, a surface energy balance with conduction layers, sun, shadows and sky view factors, and the
-Smagorinsky--Lilly closure, all after ASAM (J\"ahn et al.\ 2015, GMD 8, 317). The initial state is a stably stratified atmosphere
-($N=0.01$~s$^{-1}$, $\theta_0=300$~K) at rest relative to a uniform wind $U_0=5$~m/s.
+Smagorinsky--Lilly closure, all after ASAM (J\"ahn et al.\ 2015, GMD 8, 317). In the Leipzig cases the initial
+state is a stably stratified atmosphere ($N=0.01$~s$^{-1}$, $\theta_0=300$~K) at rest relative to a uniform wind
+$U_0=5$~m/s; the other cases (Section~\ref{sec:cases}) start from a driving-model column or a log-law profile.
 
 Variant \code{pvar = :p} (Section~\ref{sec:pvar}): the pressure is a sixth prognostic variable with the
 equation that follows from the equation of state by the chain rule, $\partial_t p=P\,\partial_t\Theta$,
@@ -58,9 +64,9 @@ above sea level). For Leipzig the city provides one file per district (63 files,
 $1.6\cdot10^6$ polygons; reading takes 17~s). The script keeps the buildings with all vertices inside the
 domain minus a margin of 8~m and outside the nudging strip.
 
-\paragraph{Terrain.} The ground of the city rises by about 11~m along the Eisenbahnstra\ss e. The present
-runs flatten it: every building is lowered to $z=0$ by its own lowest vertex (its height above its own
-ground is kept). A terrain surface would enter the level set as one more solid (the minimum with $z-z_s(x,y)$).
+\paragraph{Terrain.} The ground of the city rises by about 11~m along the Eisenbahnstra\ss e. The first runs
+flattened it (every building lowered to $z=0$ by its own lowest vertex); with the orography of
+Section~\ref{sec:terrain} the buildings keep their heights above sea level and stand on the terrain.
 
 \subsection{Level set}
 \code{building\_levelset(polys; origin, L)} builds a signed distance-like function $\varphi(x,y,z)$, $\varphi<0$
@@ -78,7 +84,40 @@ $\varphi$ at a point needs only the prisms of the leaves near it.
 \end{enumerate}
 For the large Leipzig region: 17362 convex prisms, built in 2.4~s; highest roof 142~m.
 
-\subsection{Volume and face fractions}
+\subsection{Orography (\code{src/Buildings/terrain.jl})}\label{sec:terrain}
+The terrain is one more solid of the same level set (as in ASAM), so that the ground, the buildings standing on it
+and the junctions between them form one closed cut-cell surface; nothing in the discretization distinguishes
+terrain cells from building cells.
+\begin{itemize}
+\item \emph{Heights.} \code{read\_terrain(files)} returns a \code{Terrain}, heights $h_{ij}$ on a regular grid in
+GIS coordinates, evaluated bilinearly (clamped at the edges of the grid). Readers: XYZ text tiles (e.g.\ the DGM1
+of the German states; several tiles, the points must lie on one grid, gaps filled from the neighbours), ESRI ASCII
+grids (\code{.asc}) and Surfer ASCII grids (\code{.grd}, the Bolund orography). Without a DEM,
+\code{terrain\_from\_buildings} interpolates the ground heights of the LoD2 footprints (inverse distance of the 8
+nearest footprint points, then a 1-2-1 filter); a rough substitute, used for Leipzig.
+\item \emph{Level set.} With $z_s(x,y)$ in local coordinates (the lowest terrain point of the domain is $z=0$),
+\[
+\varphi_T(x,y,z)=\frac{z-z_s(x,y)}{\sqrt{1+|\nabla z_s|^2}},\qquad
+\varphi=\min\bigl(\min_P\varphi_P,\;\varphi_T\bigr),
+\]
+a first-order signed distance (the slope by central differences of step $\delta_T$); it replaces the flat
+ground $z$ of the list above. The prisms of the buildings reach down to the lowest point of their footprint, so
+that on a slope they are buried in the terrain on the uphill side.
+\item \emph{Search.} The maxima of $z_s$ (plus a margin) over bins of 16~m are stored; a cell box lies in the
+terrain solid's reach only if its bottom is below the bin maximum, so that the sub-cell integration of
+Section~\ref{sec:fractions} is done only near the ground.
+\item \emph{Periodic lateral boundaries.} \code{periodic\_terrain(zs, Lx, Ly; wx, wy)} blends the difference to
+the opposite edge into strips of width $w_x$, $w_y$ at the east and north edges with a smoothstep,
+$z(x,y)=z_s(x,y)+S\bigl((x-L_x+w_x)/w_x\bigr)\bigl(z_s(0,y)-z_s(L_x,y)\bigr)$, then the same in $y$; buildings in
+the strips may be partly buried. With open lateral boundaries (Section~\ref{sec:open}) the real terrain runs up to
+the edges.
+\item \emph{Diagnostics.} \code{ground\_at}, \code{sample\_terrain} (the terrain saved with the grid, e.g.\ for
+the classes of the surface facets: a facet is ground if its normal is that of the terrain) and
+\code{FV3D.ground\_height} (the solid height below the first fully fluid cell of every column, for slices at a
+height above ground).
+\end{itemize}
+
+\subsection{Volume and face fractions}\label{sec:fractions}
 \code{cut\_geometry($\varphi$; $\dx$, zf, nsub, $\delta_{\text{sub}}$)} computes on the simulation grid
 ($\dx=\Delta y=4$~m, vertical faces \code{zf}) the fluid volume fraction $V_f\in[0,1]$ of every cell and
 the open fractions $A_x$, $A_y$, $A_z$ of its faces:
@@ -115,7 +154,8 @@ pressure difference alone while carrying almost no flux, and it grew to 40~m/s.
 \begin{enumerate}
 \item faces with $0<A<a_{\min}$ are closed;
 \item repeated until nothing changes: cut cells with $0<V_f<v_{\min}$ become solid; faces are open only between
-two fluid cells (periodic in $x$, $y$); fluid cells without an open face become solid.
+two fluid cells (periodic in $x$, $y$, or with \code{periodic = false} for open lateral boundaries); fluid cells
+without an open face become solid.
 \end{enumerate}
 With $v_{\min}=a_{\min}=0.1$: street domain 62940 cut cells remain; large region 55890 cells removed
 ($4.5\cdot10^{-5}$ of the fluid volume) and 94264 faces closed, 350623 cut cells remain. After the removal
@@ -187,23 +227,110 @@ momentum advection $S$. On the GPU $F$ is applied by three kernels per region (\
 %======================================================================
 \section{Boundary conditions and forcing}
 \begin{description}
-\item[Lateral] periodic in $x$ and $y$.
+\item[Lateral] periodic in $x$ and $y$ (default), or open (Section~\ref{sec:open}).
 \item[Ground, top and building surfaces] closed faces ($A=0$): no flux of mass, $\Theta$ and momentum through
-them; the normal momentum on a closed face is zero. Free slip: there is no wall friction. In the shift the
-walls enter with their geometric area (top and flat ground 1, the ground below a cut cell 0).
-\item[Top] rigid lid at $H=300$~m with a sponge on $W$ above $z_D=200$~m,
+them; the normal momentum on a closed face is zero. Without wall functions the walls are free slip. In the shift
+the walls enter with their geometric area (top and flat ground 1, the ground below a cut cell 0).
+\item[Top] rigid lid at $H$ (300~m in Leipzig) with a sponge on $W$ above $z_D$ (200~m),
 $\alpha(z)=\alpha_{\text{top}}\sin^2\!\bigl(\tfrac{\pi}{2}\tfrac{z-z_D}{H-z_D}\bigr)$, $\alpha_{\text{top}}=0.05$~s$^{-1}$,
 damping towards $W=0$ (part of the implicit acoustic operator).
-\item[Inflow] a building-free nudging strip at the east end of the periodic domain ($L_N=96$~m street, 192~m
-large): rates $\alpha_{\max}\sin^2(\pi\xi/L_N)$, $\alpha_{\max}=0.2$~s$^{-1}$, towards $\bar\rho u=\bar\rho U_0$,
-$v=0$, $w=0$ and $\rho\,\theta_{\text{ref}}(z)$; slow tendency. The strip removes the wake of the city so
-that the inflow at the west end is the undisturbed profile.
 \item[Initial state] the discrete hydrostatic column $\rho_a(z)$ for $\theta_{\text{ref}}(z)$, momentum
 $U_0\rho_a$, projected onto discretely divergence-free momenta: $\tilde DK\tilde D^T\lambda=\tilde DU_0$,
 $U=U_0-K\tilde D^T\lambda$, $K_f=\rho_f/(A_f\Delta z)$, solved by PCG with the vertical lines as
 preconditioner (host, memory $O(n)$; street domain 100~s at tolerance $10^{-10}$; large region at
-$10^{-6}$ with at most 400 iterations, the rest of the divergence is damped acoustically).
+$10^{-6}$ with at most 400 iterations, the rest of the divergence is damped acoustically). For the turbulent
+cases a block noise of a few m/s below a given height is added before the projection.
 \end{description}
+
+\subsection{Nudging: strip and frame}
+The nudging is a slow tendency (evaluated in every $N(Y_i)$, not in $W$),
+\[
+\partial_tU\mathrel{-}=\alpha_x\bigl(U-\bar\rho_xu_t(z)\bigr),\quad
+\partial_tV\mathrel{-}=\alpha_y\bigl(V-\bar\rho_yv_t(z)\bigr),\quad
+\partial_tW\mathrel{-}=\alpha_cW,\quad
+\partial_t\Theta\mathrel{-}=\alpha_c\bigl(\Theta-\rho\,\theta_t(z)\bigr),
+\]
+with the rates $\alpha_c$ at the cell centres, $\alpha_x$, $\alpha_y$ at the $x$- and $y$-faces and
+$\bar\rho$ the mean of the two neighbouring cells; $\rho$ itself is not nudged (it follows through the mass
+fluxes). Two forms (\code{CutKA(\dots; nudge)}):
+\begin{description}
+\item[Strip] \code{nudge = (; x0, x1, αmax, u, v, θ)}: the rate $\alpha_{\max}\sin^2(\pi\xi/L_N)$ in
+$x_0\le x\le x_1$, $\xi=x-x_0$, $L_N=x_1-x_0$ (Leipzig: a building-free strip at the east end of the periodic
+domain, $L_N=96$ or 192~m, $\alpha_{\max}=0.2$~s$^{-1}$, which removes the wake of the city so that the inflow at
+the west end is the undisturbed profile).
+\item[Frame] \code{nudge = (; frame = w, αmax, u, v, θ[, ρ])}: along all four edges,
+\[
+\alpha(x,y)=\alpha_{\max}\max\bigl(r(\min(x,L_x-x)),\;r(\min(y,L_y-y))\bigr),\qquad
+r(d)=\begin{cases}\cos^2\bigl(\frac{\pi}{2}\frac dw\bigr), & d<w,\\ 0,& d\ge w,\end{cases}
+\]
+i.e.\ the rate falls from $\alpha_{\max}$ at the edge to 0 at the distance $w$ (Davies relaxation). The periodic
+domain becomes a limited area: the wind of any direction enters through the frame. The targets
+$u_t(z)$, $v_t(z)$, $\theta_t(z)$ (numbers, functions of $z$ or vectors of the levels) can be changed in time by
+\code{ka\_set\_nudging!(m; u, v, θ, ρ)}, e.g.\ interpolated between the hourly columns of a driving model
+(Dresden: ICON-D2). Buildings that reach into the frame are left out of the geometry.
+\end{description}
+
+\subsection{Open lateral boundaries}\label{sec:open}
+\code{CutGrid(g3; lateral = :open)} together with a nudging frame that contains the density profile $\rho_t(z)$
+(Rosenbrock only). The frame relaxes the interior towards the targets; the boundary itself carries the targets
+into the domain and lets the flow leave it.
+\begin{enumerate}
+\item \emph{Geometry.} The halo cells beyond a domain edge get the geometry (fractions) of the edge cell; the
+boundary faces are those of the global grid at $x=0$ and (as a new face) at $x=L_x$, likewise in $y$. The edge
+columns continue into the halo, also for the rays of shadows and sky view factors.
+\item \emph{Halo state.} After every exchange the halo cells beyond the open edges are overwritten with the
+target state $(\rho_t,\rho_tu_t,\rho_tv_t,0,\rho_t\theta_t)$ (\code{\_open\_state!}; for other arrays zero
+gradient, \code{\_open\_fill!}).
+\item \emph{Boundary faces.} The normal momentum is prescribed, $M_b=\rho_t(z)\,(u_t\cdot n_{\text{in}}+\delta u)$
+with one outward velocity $\delta u$ for all boundary faces of the domain that keeps its mass:
+\[
+\delta u=\frac{F_{\text{in}}+(M-M_0)/\tau}{A_\rho},\qquad
+F_{\text{in}}=\sum_{\partial\Omega}\rho_t\,u_t\cdot n_{\text{in}}\,A,\quad A_\rho=\sum_{\partial\Omega}\rho_tA,
+\]
+$M$ the mass of the domain, $M_0$ its value at the first call and $\tau$ (\code{τmass}, 300~s) a relaxation time.
+$F_{\text{in}}$ and $A_\rho$ change only with the targets (global sums once per \code{ka\_set\_nudging!});
+$M$ is one global sum per step (\code{open\_mass}). The tendency of the prescribed boundary momenta is zero.
+\item \emph{Transport through the boundary.} On inflow faces the face value of $\theta$ and of the shifted
+velocities is the halo (target) value, first order; on outflow faces the upwind reconstruction of the interior.
+At the open edges every tile computes its own edge faces (there is no upwind neighbour tile to merge with).
+\item \emph{Linear algebra.} The stage solves run on a twin grid with \code{walls = true}: the boundary faces
+are closed and the halo is zero, since the increment of a prescribed normal momentum is zero. The stencils of the
+acoustic multigrid lose these couplings by themselves; nothing else in Section~\ref{sec:mg} changes.
+\end{enumerate}
+Mass is conserved to round-off relative to the relaxation (Dresden, 30~min: $\Delta M/M=-2\cdot10^{-11}$, a
+constant outward velocity $\delta u=-0.023$~m/s for the ICON-D2 targets, which are not divergence-free over the
+domain). \code{test/cutka\_open\_mpi.jl} compares $2\times2$ and $4\times1$ ranks with the serial run (sloping
+terrain with a building, frame, Ros2AMF and acoustic multigrid): $5\cdot10^{-14}$ with agglomeration.
+
+\subsection{Turbulent inflow (\code{cut\_inflow.jl})}\label{sec:inflow}
+Mean profiles from the targets alone give laminar inflow; an LES of a hill or an obstacle array needs resolved
+turbulence at the inflow edge. Three methods:
+\begin{description}
+\item[Cell perturbation] \code{CellPerturbation(m; Ec, nc, nrow, zmax, offset, Γ, var)} (Mu\~noz-Esparza et
+al.\ 2014, 2015; with ASAM and open boundaries J\"ahn et al.\ 2016): random perturbations, uniform in
+$[-\tilde\theta,\tilde\theta]$ and constant in blocks of $n_c\times n_c$ columns and one level, in \code{nrow} rows of
+blocks along the inflow edges (just inside the frame, \code{offset}) up to \code{zmax}, renewed every $t_p$. The
+amplitude from the perturbation Eckert number $Ec=U^2/(c_p\tilde\theta)$ (0.2 for neutral boundary layers), the period
+from $\Gamma=t_pU/(n_c\dx)=1$, $U$ the mean target speed of the layer; the inflow edges are those with inflow of the
+targets at $z_{\max}/2$. With \code{var = :uv} the horizontal velocities are perturbed instead of $\theta$
+(amplitude \code{amp} m/s). The random numbers of an event are a stateless SplitMix64 stream of the seed and the
+event number over the whole domain, so every MPI rank sees the same field and the result does not depend on the
+decomposition.
+\item[Recycling] \code{open\_inflow!(m, m, Q, x\_r)} before every step: the fluctuations of $u,v,w,\theta$ in the
+plane $x=x_r$ of the fetch (minus their mean over $y$ of every level, over fluid cells only) are added to the
+targets in the west halo and on the west boundary faces, times $\gamma$ (\code{fl}, \code{usefl} of
+\code{OpenBC}). The fetch between the edge and $x_r$ develops the turbulence of the surface layer over the real
+roughness, and the plane feeds it back. With several tiles in $x$ the tile containing the plane extracts it,
+the other tiles of its row contribute zeros, and one sum over the row communicator
+(\code{allreduce\_row\_sum}, the $p_x$ ranks with the same $c_y$) gives the plane on every tile of the row, in
+particular the west-edge tile; the $y$-means are sums over all ranks.
+\item[Precursor] \code{open\_inflow!(m, mp, Qp, x\_p)}: the same with the mid plane of a periodic channel model
+\code{mp} without the obstacle, advanced in step (flat ground, the mean flow held by a weak relaxation towards the
+log profile, $1/500$~s$^{-1}$; serial only).
+\end{description}
+Bolund (Section~\ref{sec:bolund}) compares the methods: the cell perturbation of $\theta$ is too weak in neutral
+flow ($\sigma_u=0.08$~m/s at the edge, $k/u_*^2=0.6$ at the upstream mast against 5.4 measured), recycling and
+precursor give $\sigma_u\approx1$~m/s already at the edge and $k/u_*^2\approx3$.
 
 %======================================================================
 \section{Wall functions, surface energy balance and turbulence}\label{sec:wall}
@@ -220,6 +347,8 @@ $d_L=\tfrac12\sqrt{(n_1\dx)^2+(n_2\Delta y)^2+(n_3\Delta z)^2}$ and the roughnes
 C_d=\Bigl(\frac{\kappa}{\max(\ln(d_L/z_0+1),\,0.1)}\Bigr)^2,\qquad
 \mathbf F=-\rho\,\frac{F_L}{V}\,C_d\,|\mathbf v_t|\,\bigl(\mathbf v-\mathbf n(\mathbf n\cdot\mathbf v)\bigr),\qquad \kappa=0.4 .
 \]
+The roughness length is a number or a field $z_0(x,y)$ per column (\code{drag = (; z0 = (x, y) -> \dots)}),
+e.g.\ water and land at Bolund ($3\cdot10^{-4}$ and $0.015$~m), evaluated once into $C_d$ of every wall cell.
 As in ASAM (left and right cell momenta), the force acts on the left and right shifted velocities of the cell
 with their own values; the cell tendencies return to the faces with the volume weights of the advection
 (\code{shift\_back}, on all open faces including those of masked cells). The face control volume contains the
@@ -290,6 +419,30 @@ halo exchanges in every $N(Y_i)$ and the diffusion in the advection factor (its 
 from 36 to 47\,\%). Eddy viscosity on the rank-0 tile: maximum 1.2--1.5~m$^2$/s, mean 0.09--0.10~m$^2$/s;
 with sun the skin temperatures rise to 308~K (ground), 302.5~K (walls), 307~K (roofs) after 600~s, the
 layers start at the air temperature and need hours to spin up.
+
+%======================================================================
+\section{Diagnostics and output}\label{sec:output}
+\begin{description}
+\item[Point statistics] \code{Probes(m, pts)}: the cells containing the points (local coordinates; points in
+solid cells or on other tiles are skipped); \code{probe\_sample!(p, m, Q)} adds $u,v,w,\theta$ (cell-centred
+velocities: means of the two faces) and the products $uu,vv,ww,uv,uw,vw$ to sums (one small kernel and one host
+copy of $4n_p$ values); \code{probe\_stats(p, m)} returns means and covariances on every rank (one allreduce);
+\code{probe\_reset!} after the spin-up. Bolund: 94 points (masts and a line along the flow), MUST: 1820 points
+(planes, profiles, the approach flow), sampled every 0.5~s.
+\item[Fields] \code{ka\_outfields!} computes the cell-centred fields $u,v,w$ (open-area weighted means of the two
+faces), speed, $\theta$, $\rho$ and $V_f$ in single precision on the device (NaN in solid cells); only these are
+copied to the host.
+\item[ADIOS2] (extension \code{MultiRateADIOS2Ext}, \code{using ADIOS2}): \code{ka\_output\_open(m, file;
+every, mpi)}, \code{ka\_output!(o, m, Q, t)}, \code{ka\_output\_close(o)}: one BP5 file for the whole run, one step
+per call, one block per rank with its offset in the global array $(n_x,n_y,n_z)$, the Fides data model
+\code{rectilinear} (cell centres as points, coordinates $x,y,z$, variable \code{time}), so that ParaView reads the
+stretched levels with the Fides reader. With \code{mpi = false} every rank writes its own serial file
+\code{file\_cx\_cy.bp} (fallback if the ADIOS2 library and the system MPI do not fit; on Levante both work, also
+across nodes). Output calls are collective.
+\item[VTK] (extension \code{MultiRateWriteVTKExt}): \code{FV3D.write\_vtk(file, g, q; open, zs, time,
+collection)} writes a rectilinear grid with cell data from a global state (\code{FV3D.cell\_fields}),
+\code{vtk\_collection} a \code{.pvd} time series; for small serial runs and the geometry.
+\end{description}
 
 %======================================================================
 \section{Time stepping: Rosenbrock W-method}
@@ -443,6 +596,11 @@ is in flight the kernel that needs it runs on the core columns, after the receiv
 last rows and columns.
 \item Rosenbrock driver \code{ka\_ros\_step!}: frozen data and multigrid setup once per step, then per stage
 $N(Y_i)$, the acoustic solve and the advection solve; wall-time breakdown in \code{CutRos.tsec}.
+\item Global reductions (\code{allreduce\_sum}, \code{max}, \code{min}) over all ranks; \code{allreduce\_row\_sum}
+over the $p_x$ ranks of a tile row (a communicator split by $c_y$, built with the decomposition), used by the
+recycling inflow. All of them, \code{open\_mass}, \code{probe\_stats} and the output are collective: in the
+driver scripts they must be called on every rank, never inside a rank-0 print (this made the first two-node runs
+fail with \code{MPI\_ERR\_INTERN}).
 \end{itemize}
 
 %======================================================================
@@ -487,16 +645,114 @@ exchange of every smoothing sweep.
 \subsection{Large region on $2\times2$ A100}
 \input{tab_large}
 
-\subsection{Lessons}
+%======================================================================
+\section{Terrain, open boundaries and validation cases}\label{sec:cases}
+\subsection{TU Dresden campus (\code{examples/dresden\_tu.jl})}
+Orography (DGM1, 1~m, cut to the domain) and LoD2 buildings as one geometry, driven by ICON-D2.
+\begin{center}
+\begin{tabular}{lp{12cm}}
+\toprule
+domain & $2304\times1792$~m (E 409\,400--411\,704, N 5\,652\,500--5\,654\,292, EPSG:25833)\\
+terrain & 114.6--220.7~m a.s.l.\ (Wei\ss eritz valley to the R\"acknitz heights)\\
+grid & $576\times448\times63$, $\dx=4$~m, $\Delta z=4$~m up to 170~m, stretched ($\times1.15$) to $H=600$~m\\
+buildings & 2135 (periodic) / 1675 (open; those reaching into the frame left out)\\
+cut cells & 322\,248 / 303\,153 after small-cell removal ($5\cdot10^{-5}$ of the fluid volume)\\
+forcing & ICON-D2 column above the campus, hours 9--14 UTC, start 10 UTC; initial state and targets\\
+frame & 192~m, $\alpha_{\max}=0.02$~s$^{-1}$; sponge above 450~m\\
+physics & wall functions ($z_0=0.1$~m), surface energy balance, Smagorinsky ($C_s=0.2$)\\
+\bottomrule
+\end{tabular}
+\end{center}
+Two lateral treatments: periodic (the terrain blended periodic in the frame, Section~\ref{sec:terrain}) and open
+(the real terrain up to the edges). Both ran 30~min on $2\times2$ A100 at $\dt=0.5$~s (5.1--5.7 acoustic
+iterations; 3512~s and 3331~s of wall time, i.e.\ 1.9~s per simulated second). At 10:30 UTC: mean $|u|$ at 10~m
+above ground 1.74 (periodic) and 1.91~m/s (open), maxima 11.6 and 13.5~m/s, $\max|w|\approx5$~m/s; the open run
+keeps the mass to $2\cdot10^{-11}$ with $\delta u=-0.023$~m/s. The weak ICON wind (2--4~m/s) and the 4~m grid
+make this a demonstration of the forcing chain, not a validation.
+
+\subsection{Bolund hill (\code{examples/bolund.jl})}\label{sec:bolund}
+The Bolund experiment (Ris\o{} DTU; Bechmann et al.\ 2011, BLM 141, 219 and 245): neutral flow over a 12~m high
+island with a steep escarpment, compared with the mast data of the blind comparison: the speed-up
+$\Delta S=(S-S_0)/S_0$ at the height above ground of every sonic ($S_0$ the upstream mast M0 at the same height) and
+$k/u_{*0}^2$. Direction 270$^\circ$ (the flow meets the escarpment); domain $1000\times400\times150$~m, the hill
+centre 500~m from the inflow edge; terrain from the 0.25~m Surfer grid, water level $z=0$; $z_0=3\cdot10^{-4}$~m
+(water) and 0.015~m (land) as a field; inflow log profile with $u_*=0.45$~m/s ($u(5\,\text{m})=10.9$~m/s);
+open boundaries with a 16~m frame; Smagorinsky $C_s=0.1$; levels $\Delta z=\dx/2$ near the ground, stretched by
+1.08 above 30~m.
+\begin{center}
+\begin{tabular}{lccccc}
+\toprule
+& \multicolumn{4}{c}{$\dx=2$~m, 1 GPU, 300+600~s} & $\dx=1$~m, 8 GPUs\\
+\cmidrule(lr){2-5}
+& cell $\theta$ & cell $u,v$ & recycling & precursor & recycling\\
+\midrule
+$\sigma_u$ at $x=20$~m, 5~m (m/s) & 0.08 & 0.29 & 0.99 & 0.90 & 0.84\\
+$k/u_*^2$ M0 5~m (meas.\ 5.4) & 0.6 & 1.4 & 2.7 & 2.9 & 3.0\\
+$\Delta S$ M1 2~m (meas.\ $-0.32$) & $-0.38$ & $-0.37$ & $-0.35$ & $-0.29$ & $-0.39$\\
+$\Delta S$ M2 1~m (meas.\ $-0.73$) & $+0.10$ & $0.00$ & $+0.04$ & $-0.01$ & $-0.02$\\
+$\Delta S$ M2 2~m (meas.\ $-0.42$) & $+0.30$ & $+0.20$ & $+0.25$ & $+0.20$ & $+0.20$\\
+$k/u_*^2$ M2 2~m (meas.\ 98.5) & 1.8 & 1.7 & 2.2 & 2.6 & 5.3\\
+$\Delta S$ M7 2~m (meas.\ $-0.55$) & $-0.80$ & $-0.66$ & $-0.61$ & $-0.58$ & $-0.66$\\
+$\Delta S$ M8 2~m (meas.\ $-0.87$) & $-0.22$ & $-0.31$ & $-0.29$ & $-0.30$ & $-0.43$\\
+wall time (s) & 6979 & 7356 & 6872 & 10001 & 8290\\
+\bottomrule
+\end{tabular}
+\end{center}
+The $\dx=1$~m run ($1000\times400\times99$, $\dt=0.1$~s, 200~s spin-up and 400~s averaging, $2\times4$ A100 on two
+nodes, recycling plane at $x=250$~m on the second tile in $x$) took 8.0 acoustic iterations per stage and 13.9~s of
+wall time per simulated second. Findings: (i) the cell perturbation of $\theta$ does not create turbulence in
+neutral flow; recycling and precursor do, at equal cost for recycling; (ii) the inflow turbulence is still too
+weak ($\sigma_u/u_*\approx1.9$, $k/u_*^2\approx3$ against 5.4); (iii) the speed-ups on the flanks and in the
+lee (M1, M4, M7, M8) have the right sign and size, but the separation at the escarpment edge (M2 at 1--2~m: strong
+deficit, $k/u_*^2\approx75$--100) is missed at 2~m and at 1~m.
+
+\subsection{MUST container array (\code{examples/must.jl})}
+The Mock Urban Setting Test in the EWTL wind tunnel (COST 732, scale 1:75; Biltoft 2001, Yee and Biltoft 2004),
+recomputed at full scale: $10\times12$ containers ($12.2\times2.42\times2.54$~m, the VIP car $6.1\times2.44\times3.51$~m),
+wind direction 0$^\circ$, $U_{\text{ref}}=8$~m/s at $z_{\text{ref}}=7.29$~m, log-law inflow with $z_0=0.0165$~m
+($u_*=0.525$~m/s), the roughness blocks of the tunnel in the fetch, open boundaries with a 16~m frame,
+recycling 0.6 of the fetch from the inflow edge, Smagorinsky $C_s=0.1$; domain $X=-287\dots193$~m,
+$Y=-149\dots155$~m, lid at 80~m. Comparison with the tunnel data by the hit rate of VDI 3783-9 / COST 732,
+$q$ = the fraction of points with $|P-O|\le W$ or $|P-O|/|O|\le D$, $D=0.25$, $W=0.06$ (velocities in
+$U_{\text{ref}}$), and the mean bias. $\dx=1$~m ($480\times304\times50$, $\dt=0.1$~s, 200+400~s, one A100,
+7679~s):
+\begin{center}
+\begin{tabular}{lrr cc cc cc}
+\toprule
+set & $Z$ (m) & points & $q(U)$ & bias & $q(V|W)$ & bias & $q(U_{\text{rms}})$ & $q(V_{\text{rms}}|W_{\text{rms}})$\\
+\midrule
+coarse plane & 1.28 & 306 & 0.21 & $-0.145$ & 0.66 & $-0.034$ & 0.48 & 0.25\\
+coarse plane & 2.55 & 305 & 0.76 & $-0.091$ & 0.77 & $-0.024$ & 0.80 & 0.33\\
+coarse plane & 5.10 & 289 & 1.00 & $-0.026$ & 0.98 & $-0.010$ & 0.88 & 0.61\\
+fine patches & 0.90 & 93 & 0.15 & $-0.168$ & 0.56 & $-0.023$ & 0.39 & 0.15\\
+fine patches & 2.55 & 93 & 0.84 & $-0.091$ & 0.81 & $-0.031$ & 0.68 & 0.27\\
+profiles & all & 566 & 0.70 & $-0.107$ & 0.83 & $+0.017$ & 0.70 & 0.41\\
+UW planes & 2.55 & 39 & 0.95 & $-0.063$ & 0.82 & $+0.004$ & 0.87 & 0.23\\
+\bottomrule
+\end{tabular}
+\end{center}
+Above the containers the mean flow is reproduced ($q(U)=1.0$ at twice the container height); near the ground
+($Z\le1.3$~m, one or two cells) the speed is too low, and the fluctuations are too weak everywhere: at the approach
+mast ($X=-144$~m) $U/U_{\text{ref}}$ agrees within 0.1, but $V_{\text{rms}}$, $W_{\text{rms}}$ and $u'w'$ are
+about half of the tunnel values, the same deficit of the inflow turbulence as at Bolund. A run at
+$\dx=0.5$~m ($960\times608\times74$, $2\times4$ A100) is queued.
+
+%======================================================================
+\section{Lessons}
 \begin{enumerate}
 \item Real geometry needs small-cell removal and the closing of slit faces (thresholds 0.1).
 \item The acoustic factor dominates the cost; with gravity explicit in $W$ its Schur complement is scalar and
 exact (7 instead of 20 nonzeros per cell, $-34\,\%$ acoustic time).
 \item The stopping criterion must be a pressure: energy norm, relative drop $10^{-3}$ or $10^{-4}\cdot\frac12\rho U^2$.
 \item Several GPUs pay only with enough cells per GPU; the multigrid needs agglomeration of the coarse levels.
-\item Wall friction, surface energy balance and the Smagorinsky closure are in (Section~\ref{sec:wall}).
-Open: reflections and long-wave exchange between facets, stability corrections of $C_h$, a TKE closure, the
-terrain of the city, fewer exchanges per smoothing sweep.
+\item Wall friction, surface energy balance and the Smagorinsky closure are in (Section~\ref{sec:wall}),
+the terrain is part of the geometry (Section~\ref{sec:terrain}), the lateral boundaries can be open with a
+mass-conserving normal velocity (Section~\ref{sec:open}).
+\item Turbulent inflow needs recycling or a precursor; the cell perturbation of $\theta$ does nothing in neutral
+flow. Even then the inflow turbulence is about half of the measured one (Bolund, MUST).
+\item Open: the separation at sharp terrain edges (Bolund M2), the near-wall resolution of the container array,
+reflections and long-wave exchange between facets, stability corrections of $C_h$, a TKE closure, fewer
+exchanges per smoothing sweep.
 \end{enumerate}
 
 %======================================================================
@@ -505,9 +761,11 @@ terrain of the city, fewer exchanges per smoothing sweep.
 # geometry (writes examples/out/leipzig_grid[_large].bin)
 julia -t 16 --project=examples examples/leipzig_eisenbahnstrasse.jl geometry
 # run on one GPU: T, dt, number of outputs
-BUILDINGS_GPU=1 julia --project=gpuenv examples/leipzig_eisenbahnstrasse.jl 600 0.5 12
+BUILDINGS_GPU=1 julia --project=gpuenv \
+    examples/leipzig_eisenbahnstrasse.jl 600 0.5 12
 # 2 x 2 GPUs (Levante)
-LEIP_CASE=large LEIP_PX=2 LEIP_PY=2 BUILDINGS_GPU=1 srun -n 4 jobs/gpu_wrapper.sh -n 4 \
+LEIP_CASE=large LEIP_PX=2 LEIP_PY=2 BUILDINGS_GPU=1 \
+  srun -n 4 jobs/gpu_wrapper.sh -n 4 \
     -e "julia --project=gpuenv examples/leipzig_eisenbahnstrasse.jl 900 0.5 18"
 \end{verbatim}
 Switches: \code{LEIP\_CASE} (street | large), \code{LEIP\_APREC} (mgp | mg), \code{LEIP\_JGRAV} (explicit |
@@ -519,6 +777,27 @@ euclid), \code{LEIP\_ADPREC} (none | gs | jacobi), \code{LEIP\_AGG} (agglomerati
 \code{CutKA(grid, dec; gas, sponge, nudge, jform, vertical, pvar, drag, surface, smagorinsky)},
 \code{ka\_surface\_init!}, \code{ka\_surface\_step!}, \code{surface\_fields}, \code{eddy\_viscosity},
 \code{CutRos(m, s; aprec, aggcols, adprec, jgrav)}, \code{ros\_energy\_norm!},
-\code{ka\_ros\_step!(m, Q, dt, tab, w; tol, atol, preset)}.
+\code{ka\_ros\_step!(m, Q, dt, tab, w; tol, atol, preset)}; geometry \code{read\_terrain},
+\code{terrain\_from\_buildings}, \code{building\_levelset(polys; origin, L, z0, terrain)},
+\code{periodic\_terrain}, \code{remove\_small\_cells!(cg; vmin, amin, periodic)}; boundaries
+\code{CutGrid(g3; px, py, cx, cy, lateral = :open)}, \code{CutKA(\dots; nudge = (; frame, αmax, u, v, θ, ρ,
+τmass))}, \code{ka\_set\_nudging!}, \code{open\_mass}; inflow \code{CellPerturbation}, \code{cell\_perturb!},
+\code{open\_inflow!}; diagnostics \code{Probes}, \code{probe\_sample!}, \code{probe\_stats}, \code{probe\_reset!},
+\code{ka\_output\_open}, \code{ka\_output!}, \code{ka\_output\_close}, \code{FV3D.write\_vtk}.
+
+The other cases (geometry once on the CPU, then the run on GPUs; switches in the headers of the scripts):
+\begin{verbatim}
+julia -t 16 --project=gpuenv examples/dresden_tu.jl geometry
+DD_PX=2 DD_PY=2 BUILDINGS_GPU=1 \
+  srun -n 4 jobs/gpu_wrapper.sh -n 4 \
+    -e "julia --project=gpuenv examples/dresden_tu.jl 1800 0.5 18"
+julia -t 32 --project=gpuenv examples/bolund.jl geometry
+BO_DX=1 BO_INFLOW=recycle BO_PX=2 BO_PY=4 BUILDINGS_GPU=1 \
+  srun -n 8 jobs/gpu_wrapper.sh -n 8 \
+    -e "julia --project=gpuenv examples/bolund.jl 200 400 0.1"
+MU_DX=0.5 MU_PX=2 MU_PY=4 BUILDINGS_GPU=1 \
+  srun -n 8 jobs/gpu_wrapper.sh -n 8 \
+    -e "julia --project=gpuenv examples/must.jl 150 270 0.05"
+\end{verbatim}
 
 \end{document}
