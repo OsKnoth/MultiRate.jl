@@ -706,6 +706,103 @@ weak ($\sigma_u/u_*\approx1.9$, $k/u_*^2\approx3$ against 5.4); (iii) the speed-
 lee (M1, M4, M7, M8) have the right sign and size, but the separation at the escarpment edge (M2 at 1--2~m: strong
 deficit, $k/u_*^2\approx75$--100) is missed at 2~m and at 1~m.
 
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.75\textwidth]{bolund_terrain.png}
+\caption{Bolund: orography of the 0.25~m grid (height above the water, which is $z=0$ of the model) and the masts
+M1--M8 of the blind comparison in the Bolund frame; M0 (upstream reference, $x=-181$~m) and M9 ($x=327$~m) lie
+outside the map. Wind direction 270$^\circ$: the flow comes from the left and meets the escarpment between M7 and
+M6. The model domain is the frame shifted by $(500, 200)$~m.}
+\label{fig:bolund_terrain}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{bolund_masts.png}
+\caption{Bolund, 270$^\circ$: speed-up $\Delta S$ (left) and $k/u_{*0}^2$ (right, logarithmic) at the sonics about
+2~m (top) and 5~m (bottom) above ground, against the position $x$ along the flow; measurement (black diamonds)
+and the five runs (coloured, shifted slightly in $x$ to separate them). Masts at different $y$ (e.g.\ M2, M5) are not
+on one line.}
+\label{fig:bolund_masts}
+\end{figure}
+
+\IfFileExists{bolund_slices.png}{%
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{bolund_slices.png}
+\caption{Bolund, $\dx=1$~m, recycling inflow, $2\times4$ A100: wind speed, mean over $t=240\dots600$~s (output
+every 30~s) and instantaneous at $t=600$~s, in the horizontal planes 5~m and 15~m above the water and in the
+vertical section through the hill centre along the flow ($y=200$~m of the model, $y=0$ of the Bolund frame).}
+\label{fig:bolund_slices}
+\end{figure}}{}
+
+\paragraph{The figures.} Figure~\ref{fig:bolund_masts} shows the pattern of the table for all sonics. The speed-ups
+on the windward flank (M7, M1), on the plateau (M3 at 5~m) and in the lee (M4) are close to the measurements for
+all inflow methods; the runs differ mainly in the turbulence. The measured $k/u_*^2$ is larger everywhere, by a
+factor of about two in the undisturbed flow (M0, M9) and by an order of magnitude behind the escarpment edge (M6,
+M2, M3 at 2~m, M5, M8). The 1~m run is the only one that produces a TKE maximum behind the edge (M6, M2: 14 and
+5.3 at 2~m), but it is still far too weak, and the strong speed deficit at M2 (1--2~m) and M8 (2~m, in the lee
+of the steep downstream slope) is missed. Mast M5 on the southern flank, at the foot of the slope, is too fast in
+all runs.
+
+\subsubsection*{Runs on Levante}
+All runs: direction 270$^\circ$, Smagorinsky $C_s=0.1$, open boundaries with a 16~m frame, Ros2AMF with the
+acoustic multigrid, A100 GPUs (\code{jobs/bolund*.sh}, output in \code{/scratch/b/b383021/MultiRate\_cut}).
+\begin{center}
+\footnotesize
+\begin{tabular}{llllll}
+\toprule
+job & $\dx$ & inflow & GPUs & simulated & result\\
+\midrule
+29448907 & 2 m & cell $\theta$ ($Ec=0.2$) & 1 & 300+600 s & completed, 1 h 59 min\\
+29453576 & 2 m & cell $\theta$ ($Ec=0.05$) & 1 & 300+600 s & completed, 1 h 59 min\\
+29453577 & 2 m & cell $u,v$ (1 m/s) & 1 & 300+600 s & completed, 2 h 05 min\\
+29453578 & 2 m & recycling ($x=250$ m) & 1 & 300+600 s & completed, 1 h 56 min\\
+29453579 & 2 m & precursor (400 m channel) & 1 & 300+600 s & completed, 3 h 18 min\\
+29462692 & 1 m & recycling & 4 (1 node) & -- & out of GPU memory\\
+29506282 & 1 m & recycling & $2\times4$ (2 nodes) & -- & plane not on the west tile\\
+29535750 & 1 m & recycling & $1\times8$ (2 nodes) & 50 s & \code{MPI\_ERR\_INTERN}\\
+29549335 & 1 m & recycling & $2\times4$ (2 nodes) & 200+400 s & completed, 2 h 22 min\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsubsection*{Numerical and technical problems}
+\begin{enumerate}
+\item \emph{Turbulent inflow.} The cell perturbation of $\theta$ (Muñoz-Esparza et al.), designed for
+convective and stable boundary layers, does not trigger turbulence in neutral flow: $\sigma_u=0.08$~m/s at the
+inflow edge, $k/u_*^2=0.6$ at M0. Perturbing $u,v$ helps a little. Recycling and the precursor give
+$\sigma_u\approx1$~m/s at the edge; recycling costs nothing extra, the precursor 70\,\% more.
+\item \emph{Memory.} The 1~m grid (40 M cells, 6.3 GB geometry file, 1.6 GB divergence-free start) does not fit
+on four A100 of 40 GB: the multigrid and the Rosenbrock work arrays need 11 GiB more on one GPU. Two nodes
+(8 GPUs) are needed.
+\item \emph{Recycling on several tiles in $x$.} \code{open\_inflow!} assumed that the plane lies on every rank
+(one tile in $x$); with $2\times4$ tiles it lies on the second tile only. Generalized
+(Section~\ref{sec:inflow}): the owner extracts the plane, the row communicator sums it onto all tiles of the row.
+Tested against the serial run on $2\times2$ and $4\times1$ ranks (difference $10^{-9}$, as without inflow).
+\item \emph{A collective call on one rank.} The progress print called \code{open\_mass} (an \code{Allreduce})
+inside the rank-0 print, so only rank 0 entered the collective: \code{MPI\_ERR\_INTERN} after 499 steps. A
+diagnostic job on two nodes showed that MPI itself (UCX, GPU-aware, row communicators) works across nodes; the
+fix computes $\Delta M$ on every rank. The same bug was removed from the MUST script.
+\item \emph{ADIOS2 with MPI.} The switch test in the job scripts had a wrong global shape (4 values for 4 ranks
+of 2 values each), so it always failed and the runs wrote one file per rank (8 files of 2.8 GB for the 1 m run).
+With the corrected test, ADIOS2 with MPI works on one and on two nodes; later runs write one file.
+\item \emph{Diagnostics.} The printed $\max|w|$ is that of the rank-0 tile only (\code{local}); for the 1 m run
+on $2\times4$ tiles this tile does not contain the hill, so its 1.9~m/s are not comparable with the 13~m/s of the
+2~m runs on one GPU.
+\item \emph{Queue.} The GPU allocation of bb1143 is used up for the period (fair share 0); jobs start with low
+priority, the 1 m run after about 17 hours in the queue.
+\end{enumerate}
+
+\subsubsection*{Planned runs}
+\begin{enumerate}
+\item Stronger inflow turbulence: recycling plane further downstream, or recycling plus cell perturbations of
+$u,v$, aiming at $\sigma_u/u_*\approx2.4$ and $k/u_*^2\approx5.4$ at M0.
+\item The closure at the escarpment edge: $C_s=0.05$ or no Smagorinsky term at 1~m.
+\item The other directions of the blind comparison (239$^\circ$, 255$^\circ$, 90$^\circ$).
+\item Time-averaged output on the device (means and variances of the fields), instead of instantaneous fields.
+\end{enumerate}
+
 \subsection{MUST container array (\code{examples/must.jl})}
 The Mock Urban Setting Test in the EWTL wind tunnel (COST 732, scale 1:75; Biltoft 2001, Yee and Biltoft 2004),
 recomputed at full scale: $10\times12$ containers ($12.2\times2.42\times2.54$~m, the VIP car $6.1\times2.44\times3.51$~m),
